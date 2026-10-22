@@ -133,35 +133,21 @@ async function groupCurrentWindow(windowId) {
       await ungroupWindow(windowId);
     }
 
-    if (activeMode === "merge_smart") {
-      const snapshot = await collectMergeSnapshot(windowId);
-      const movable = [
-        ...snapshot.existing.flatMap((group) => group.tabs),
-        ...snapshot.ungrouped,
-      ];
-      if (movable.length < 2) {
-        result = "grey";
-        return;
-      }
-      const existingIds = new Set(snapshot.existing.map((group) => group.keepId));
-      const groups = mergeIntoExisting(snapshot.existing, snapshot.ungrouped);
-      await applyMergeGroups(
-        windowId,
-        groups,
-        new Set(movable.map((tab) => tab.id)),
-        existingIds
-      );
-      return;
-    }
-
-    const tabs = await collectUngroupedTabs(windowId);
-    if (tabs.length < 2) {
+    const snapshot = await collectMergeSnapshot(windowId);
+    const { existing, ungrouped } = snapshot;
+    if (!ungrouped.length || (!existing.length && ungrouped.length < 2)) {
       result = "grey";
       return;
     }
-
-    const groups = clusterTabs(tabs);
-    await applyGroups(windowId, groups, new Set(tabs.map((tab) => tab.id)));
+    const groups = mergeIntoExisting(existing, ungrouped, {
+      joinExisting: activeMode === "merge_smart",
+    });
+    await applyMergeGroups(
+      windowId,
+      groups,
+      new Set(ungrouped.map((tab) => tab.id)),
+      new Set(existing.map((group) => group.keepId))
+    );
   } catch (error) {
     console.error("Group Four failed:", error);
     result = "red";
@@ -204,16 +190,6 @@ function isSkippable(tab) {
   if (!tab.id || tab.id === chrome.tabs.TAB_ID_NONE) return true;
   const url = tab.url || "";
   return SKIP_URL_PREFIXES.some((prefix) => url.startsWith(prefix));
-}
-
-async function collectUngroupedTabs(windowId) {
-  const tabs = await chrome.tabs.query({ windowId });
-  return tabs
-    .filter(
-      (tab) =>
-        !isSkippable(tab) && tab.groupId === chrome.tabGroups.TAB_GROUP_ID_NONE
-    )
-    .map(tabPayload);
 }
 
 async function collectMergeSnapshot(windowId) {
@@ -310,37 +286,6 @@ async function tryGroupTabs(options) {
     console.error("Group Four: tabs.group failed", error, options);
     return null;
   }
-}
-
-async function applyGroups(windowId, groups, validIds) {
-  const remaining = new Set(validIds);
-  const byId = await loadTabMap(windowId);
-  const packed = [];
-  for (const group of groups) {
-    const requested = [
-      ...new Set((group.ids || []).map(Number).filter((id) => remaining.has(id))),
-    ];
-    const ids = stillEligible(byId, requested, true);
-    if (ids.length < 2 && group.name !== "Misc") continue;
-    if (!ids.length) continue;
-
-    const groupId = await tryGroupTabs({
-      tabIds: ids,
-      createProperties: { windowId },
-    });
-    if (groupId == null) continue;
-    const size = await applyGroupStyle(groupId, group, ids.length);
-    markGrouped(byId, ids, groupId);
-    packed.push({
-      id: groupId,
-      kind: group.kind || groupKindName(group.name),
-      size,
-    });
-    for (const id of ids) remaining.delete(id);
-  }
-  await packGroups(packed);
-  await orderPackedGroupTabs(packed);
-  await revealActiveGroup(windowId);
 }
 
 async function applyMergeGroups(windowId, groups, validIds, existingIds) {

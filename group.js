@@ -111,8 +111,10 @@ const STOPWORDS = new Set([
   "amazon",
   "devpost",
   "linkedin",
-  "world",
 ]);
+
+const BROAD_WORDS = new Set(["world", "play", "make", "learn", "get"]);
+const APP_LABELS = new Set(["slack", "discord"]);
 
 const GENERIC_HOST_PARTS = new Set([
   "www",
@@ -404,10 +406,6 @@ function isOpaqueId(token) {
   return token.length >= 10 && /\d/.test(token) && /[a-z]/.test(token);
 }
 
-function isSpecific(token) {
-  return token.length >= 4 || /\d/.test(token) || TOKEN_TO_TOPIC.has(token);
-}
-
 function tokenRank(token) {
   let score = token.length;
   if (/\d/.test(token)) score += 12;
@@ -429,6 +427,32 @@ function tokenize(text) {
 }
 
 const PATH_GENERIC = new Set([
+  "app",
+  "article",
+  "articles",
+  "browse",
+  "channel",
+  "channels",
+  "chat",
+  "client",
+  "dashboard",
+  "home",
+  "item",
+  "items",
+  "post",
+  "posts",
+  "product",
+  "products",
+  "profile",
+  "project",
+  "projects",
+  "result",
+  "results",
+  "search",
+  "setting",
+  "settings",
+  "tourn",
+  "wiki",
   "course",
   "courses",
   "document",
@@ -530,10 +554,9 @@ function isNoiseToken(token) {
 }
 
 const TYPE_MIN_SIZE = 2;
-const MERGE_SCORE_FLOOR = 70;
-
 const LINK_MIN_SIZE = 3;
 const MAX_ACTIVITY_GROUPS = 5;
+const MIN_SHARED_VOCABULARY = 3;
 const SITE_BONUS = 0.35;
 const TOPIC_BONUS = 0.4;
 const RESERVED_NAMES = ["Docs", "Gmail", "YouTube", "Chat", "Misc"];
@@ -615,28 +638,97 @@ function stem(token) {
   return token;
 }
 
+function linkable(token) {
+  return (
+    !STOPWORDS.has(token) &&
+    !BROAD_WORDS.has(token) &&
+    !isNumeric(token) &&
+    !isNoiseToken(token) &&
+    !isOpaqueId(token) &&
+    (token.length >= 4 || /\d/.test(token) || TOKEN_TO_TOPIC.has(token))
+  );
+}
+
+function linkTokens(list) {
+  return new Set(list.filter(linkable).map(stem).filter(linkable));
+}
+
+function phraseWord(word) {
+  return (
+    word.length >= 4 &&
+    /^[a-z]+$/.test(word) &&
+    !STOPWORDS.has(word) &&
+    !APP_LABELS.has(word) &&
+    !isNoiseToken(word) &&
+    !isOpaqueId(word)
+  );
+}
+
+function wordPlaces(words) {
+  const places = new Map();
+  words.forEach((word, index) => {
+    const key = stem(word);
+    if (!places.has(key)) places.set(key, index / words.length);
+  });
+  return places;
+}
+
+function titlePhrases(words, siteBrand) {
+  const phrases = new Map();
+  const usable = (word) => phraseWord(word) && word !== siteBrand;
+  for (let i = 0; i + 1 < words.length; i += 1) {
+    const a = words[i];
+    const b = words[i + 1];
+    if (a === b || !usable(a) || !usable(b)) continue;
+    const key = `${a} ${b}`;
+    if (!phrases.has(key)) phrases.set(key, i / words.length);
+  }
+  return phrases;
+}
+
 function linkFeatures(tab) {
   const host = effectiveHost(tab);
   const hosts = siteTopic(host, tab.url) ? [] : hostTokens(host);
-  const tokens = new Set(
-    [...tokenize(tab.title), ...hosts, ...pathTokens(tab.url)]
-      .filter(
-        (token) =>
-          !STOPWORDS.has(token) &&
-          !isNumeric(token) &&
-          !isNoiseToken(token) &&
-          !isOpaqueId(token) &&
-          (token.length >= 4 || /\d/.test(token) || TOKEN_TO_TOPIC.has(token))
-      )
-      .map(stem)
-      .filter((token) => !STOPWORDS.has(token) && !PATH_GENERIC.has(token))
+  const words = titleWords(tab.title);
+  const tokens = linkTokens([...tokenize(tab.title), ...hosts]);
+  const extra = new Set(
+    [...linkTokens(pathTokens(tab.url))].filter((token) => !tokens.has(token))
   );
   return {
     id: tab.id,
     tokens,
+    extra,
+    all: new Set([...tokens, ...extra]),
     topics: new Set(analyzeTab(tab).topics),
     site: hasSiteSignal(host) ? siteKey(host) : "",
+    places: wordPlaces(words),
+    phrases: titlePhrases(words, siteKey(host).split(".")[0]),
   };
+}
+
+function markSharedWords(feats) {
+  const counts = new Map();
+  for (const feat of feats) {
+    for (const token of feat.all) addCount(counts, token);
+  }
+  for (const feat of feats) {
+    feat.shared = new Set([...feat.tokens].filter((token) => counts.get(token) >= 2));
+  }
+  return feats;
+}
+
+function unionSize(a, b) {
+  return a.size + b.size - intersectionSize(a, b);
+}
+
+function wordOverlap(a, b) {
+  const shared = intersectionSize(a.all || a.tokens, b.all || b.tokens);
+  if (!shared) return 0;
+  if (a.shared && b.shared) {
+    return Math.min(1, shared / Math.max(MIN_SHARED_VOCABULARY, unionSize(a.shared, b.shared)));
+  }
+  const union = unionSize(a.tokens, b.tokens) || unionSize(a.all || a.tokens, b.all || b.tokens);
+  return union ? Math.min(1, shared / union) : 0;
 }
 
 function jaccard(a, b) {
@@ -646,7 +738,7 @@ function jaccard(a, b) {
 }
 
 function similarity(a, b) {
-  let sim = jaccard(a.tokens, b.tokens);
+  let sim = wordOverlap(a, b);
   if (a.site && a.site === b.site) sim += SITE_BONUS;
   if (intersectionSize(a.topics, b.topics) > 0) sim += TOPIC_BONUS;
   return Math.min(1, sim);
@@ -698,21 +790,47 @@ function averageLinkage(feats, threshold) {
 function nameCandidates(members) {
   const topicCount = new Map();
   const tokenCount = new Map();
+  const tokenPlace = new Map();
+  const phraseCount = new Map();
   const siteCount = new Map();
   for (const f of members) {
     for (const topic of f.topics) addCount(topicCount, topic);
-    for (const token of f.tokens) addCount(tokenCount, token);
+    for (const token of f.tokens) {
+      addCount(tokenCount, token);
+      const place = f.places && f.places.has(token) ? f.places.get(token) : 1;
+      tokenPlace.set(token, (tokenPlace.get(token) || 0) + place);
+    }
+    for (const [key, place] of f.phrases || []) {
+      const seen = phraseCount.get(key) || { count: 0, place: 0 };
+      seen.count += 1;
+      seen.place += place;
+      phraseCount.set(key, seen);
+    }
     if (f.site) addCount(siteCount, f.site);
   }
-  const ranked = (map) =>
-    [...map].sort((a, b) => b[1] - a[1] || b[0].length - a[0].length);
   const names = [];
-  const topic = ranked(topicCount)[0];
+  const topic = [...topicCount].sort((a, b) => b[1] - a[1])[0];
   if (topic && topic[1] * 2 > members.length) names.push(topic[0]);
-  for (const [token, count] of ranked(tokenCount)) {
-    if (count >= 2) names.push(titleCase(token));
+
+  const place = (token) => tokenPlace.get(token) / tokenCount.get(token);
+  const words = [...tokenCount]
+    .filter(([, count]) => count >= 2)
+    .sort((a, b) => b[1] - a[1] || place(a[0]) - place(b[0]) || b[0].length - a[0].length)
+    .map(([token]) => token);
+  const top = words[0];
+  if (top) {
+    const phrases = [...phraseCount]
+      .filter(
+        ([key, phrase]) =>
+          phrase.count >= 2 &&
+          phrase.count * 2 >= members.length &&
+          key.split(" ").map(stem).includes(top)
+      )
+      .sort((a, b) => b[1].count - a[1].count || a[1].place / a[1].count - b[1].place / b[1].count);
+    if (phrases.length) names.push(phrases[0][0].split(" ").map(titleCase).join(" "));
   }
-  const site = ranked(siteCount)[0];
+  for (const token of words) names.push(titleCase(token));
+  const site = [...siteCount].sort((a, b) => b[1] - a[1] || b[0].length - a[0].length)[0];
   if (site) names.push(titleCase(site[0].split(".")[0]));
   return names;
 }
@@ -815,7 +933,7 @@ function absorbSmallerGroups(groups) {
 }
 
 function decentFloor(tabCount) {
-  return tabCount >= 60 ? 0.08 : 0.1;
+  return tabCount >= 60 ? 0.1 : 0.15;
 }
 
 function coarseFloor(tabCount) {
@@ -833,11 +951,12 @@ function memberSimilarity(aMembers, bMembers) {
   return sum / (aMembers.length * bMembers.length);
 }
 
-function limitActivityGroups(clusters, tabCount) {
+function limitActivityGroups(clusters, tabCount, maxGroups) {
+  if (maxGroups <= 0) return { kept: [], ejected: [...clusters] };
   const floor = coarseFloor(tabCount);
   const kept = clusters.filter(keepCluster);
   const ejected = clusters.filter((cluster) => !keepCluster(cluster));
-  while (kept.length > MAX_ACTIVITY_GROUPS) {
+  while (kept.length > maxGroups) {
     let best = -1;
     let bi = 0;
     let bj = 1;
@@ -866,6 +985,15 @@ function limitActivityGroups(clusters, tabCount) {
   return { kept, ejected };
 }
 
+const NEAREST_MEMBERS = 3;
+
+function nearestSimilarity(feat, members) {
+  if (!members.length) return 0;
+  const scores = members.map((member) => similarity(feat, member)).sort((a, b) => b - a);
+  const top = scores.slice(0, NEAREST_MEMBERS);
+  return top.reduce((sum, score) => sum + score, 0) / top.length;
+}
+
 function assignLeftovers(groups, pool, tabCount) {
   const floor = decentFloor(tabCount);
   const misc = [];
@@ -873,7 +1001,7 @@ function assignLeftovers(groups, pool, tabCount) {
     let best = null;
     let bestScore = 0;
     for (const group of groups) {
-      const score = memberSimilarity([feat], group.members);
+      const score = nearestSimilarity(feat, group.members);
       if (score > bestScore) {
         bestScore = score;
         best = group;
@@ -889,12 +1017,17 @@ function assignLeftovers(groups, pool, tabCount) {
   return misc;
 }
 
-function clusterTabs(tabs) {
+function clusterTabs(tabs, options = {}) {
+  if (!tabs.length) return [];
+  const slots = Math.max(0, options.slots ?? MAX_ACTIVITY_GROUPS);
+  const windowSize = Math.max(tabs.length, options.windowSize || 0);
   const order = new Map(tabs.map((tab, index) => [tab.id, index]));
   const byOrder = (a, b) => (order.get(a) ?? 0) - (order.get(b) ?? 0);
-  const feats = tabs.map(linkFeatures);
+  const feats = options.features
+    ? tabs.map((tab) => options.features.get(tab.id)).filter(Boolean)
+    : markSharedWords(tabs.map(linkFeatures));
   const tabById = new Map(tabs.map((tab) => [tab.id, tab]));
-  const linked = averageLinkage(feats, decentFloor(tabs.length));
+  const linked = averageLinkage(feats, decentFloor(windowSize));
   const container = [];
   const activities = [];
   const loose = [];
@@ -911,7 +1044,7 @@ function clusterTabs(tabs) {
     else activities.push(members);
   }
 
-  const taken = new Set(RESERVED_NAMES);
+  const taken = new Set([...RESERVED_NAMES, ...(options.taken || [])]);
   let groups = activities.map((members) => ({
     name: "",
     color: "grey",
@@ -922,10 +1055,11 @@ function clusterTabs(tabs) {
   }));
   groups = absorbSmallerGroups(groups);
   loose.push(...container);
-  if (groups.length > MAX_ACTIVITY_GROUPS) {
+  if (groups.length > slots) {
     const limited = limitActivityGroups(
       groups.map((group) => group.members),
-      tabs.length
+      windowSize,
+      slots
     );
     loose.push(...limited.ejected);
     groups = limited.kept.map((members) => ({
@@ -944,7 +1078,7 @@ function clusterTabs(tabs) {
   for (const feat of feats) {
     if (!used.has(feat.id)) pool.set(feat.id, feat);
   }
-  const miscIds = assignLeftovers(groups, [...pool.values()], tabs.length);
+  const miscIds = assignLeftovers(groups, [...pool.values()], windowSize);
 
   for (const group of groups) {
     group.name = nameCluster(group.members, taken);
@@ -1061,13 +1195,6 @@ function typeAndMiscGroups(tabs) {
   return groups;
 }
 
-function groupKind(name) {
-  const base = baseName(name);
-  if (base === "Misc") return "misc";
-  if (base === "Docs" || base === "Gmail" || base === "YouTube" || base === "Chat") return "type";
-  return "context";
-}
-
 function withTypeAndMisc(tabs, groups) {
   groups.push(...typeAndMiscGroups(unusedTabs(tabs, groups)));
   return groups;
@@ -1167,77 +1294,48 @@ function intersectionSize(a, b) {
   return n;
 }
 
-function scoreAgainstGroup(item, groupTokens, groupTopics) {
-  const shared = intersectionSize(item.tokenSet, groupTokens);
-  if (shared >= 2) return 400 + shared * 20;
-  if (shared === 1) {
-    let token;
-    for (const value of item.tokenSet) {
-      if (groupTokens.has(value)) {
-        token = value;
-        break;
-      }
-    }
-    if (!token || isNumeric(token) || !isSpecific(token)) return 0;
-    return 180 + token.length * 8;
-  }
-  for (const topic of item.topics) {
-    if (groupTopics.has(topic)) return 100;
-  }
-  return 0;
-}
+function mergeIntoExisting(existing, ungrouped, options = {}) {
+  const allTabs = [...existing.flatMap((group) => group.tabs), ...ungrouped];
+  const windowSize = allTabs.length;
+  const features = new Map(
+    markSharedWords(allTabs.map(linkFeatures)).map((feat) => [feat.id, feat])
+  );
+  const isMisc = (group) => baseName(group.name) === "Misc";
+  const misc = existing.find(isMisc);
+  const activities = existing.filter((group) => !isMisc(group));
 
-function mergeIntoExisting(existing, ungrouped) {
-  const prepared = existing.map((group) => {
-    const analyzed = group.tabs.map(analyzeTab);
-    const tokens = unique([
-      ...tokenize(baseName(group.name)),
-      ...analyzed.flatMap((item) => [...item.tokenSet]),
-    ]);
-    const topics = new Set();
-    for (const item of analyzed) {
-      for (const topic of item.topics) topics.add(topic);
-    }
-    for (const token of tokens) {
-      const topic = TOKEN_TO_TOPIC.get(token);
-      if (topic) topics.add(topic);
-    }
-    return {
-      keepId: group.keepId,
-      name: group.name,
-      color: group.color,
-      tokens: new Set(tokens),
-      topics,
-      ids: group.tabs.map((tab) => tab.id),
-    };
-  });
+  const targets = activities.map((group) => ({
+    keepId: group.keepId,
+    name: baseName(group.name) || group.name,
+    color: group.color || colorForName(baseName(group.name) || "Group"),
+    ids: [],
+    kind: "context",
+    members: group.tabs.map((tab) => features.get(tab.id)),
+  }));
 
-  const leftovers = [];
-  for (const tab of ungrouped) {
-    const item = analyzeTab(tab);
-    const type = detectType(tab);
-    let best = null;
-    for (const group of prepared) {
-      let score = scoreAgainstGroup(item, group.tokens, group.topics);
-      if (type && type === baseName(group.name)) score = Math.max(score, 80);
-      if (score < MERGE_SCORE_FLOOR) continue;
-      if (!best || score > best.score) best = { group, score };
-    }
-    if (best) best.group.ids.push(tab.id);
-    else leftovers.push(tab);
+  let rest = ungrouped;
+  if (options.joinExisting && targets.length) {
+    const pool = ungrouped.map((tab) => features.get(tab.id));
+    const stay = new Set(assignLeftovers(targets, pool, windowSize));
+    rest = ungrouped.filter((tab) => stay.has(tab.id));
   }
 
-  const groups = prepared
+  const groups = targets
     .filter((group) => group.ids.length)
-    .map((group) => ({
-      name: baseName(group.name) || group.name,
-      color: group.color || colorForName(group.name || "Group"),
-      ids: unique(group.ids),
-      keepId: group.keepId,
-      kind: groupKind(baseName(group.name)),
-    }));
-
-  groups.push(...clusterTabs(leftovers));
+    .map(({ members, ...group }) => ({ ...group, ids: unique(group.ids) }));
+  const fresh = clusterTabs(rest, {
+    slots: MAX_ACTIVITY_GROUPS - activities.length,
+    windowSize,
+    features,
+    taken: targets.map((group) => group.name),
+  });
+  for (const group of fresh) {
+    if (group.kind === "misc" && misc) {
+      group.keepId = misc.keepId;
+      group.color = misc.color || group.color;
+    }
+    groups.push(group);
+  }
   return groups;
 }
 
