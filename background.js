@@ -59,11 +59,11 @@ const RESULT_BORDERS = {
 };
 
 chrome.runtime.onInstalled.addListener(() => {
-  setupMenus();
+  void setupMenus();
 });
 
 chrome.runtime.onStartup.addListener(() => {
-  setupMenus();
+  void restoreMode();
 });
 
 chrome.contextMenus.onClicked.addListener(async (info) => {
@@ -75,19 +75,64 @@ chrome.action.onClicked.addListener(async (tab) => {
   await groupCurrentWindow(tab.windowId);
 });
 
-async function setupMenus() {
+let menuSetup = Promise.resolve();
+
+function setupMenus() {
+  const run = menuSetup.then(installMenus, installMenus);
+  menuSetup = run.then(
+    () => {},
+    () => {}
+  );
+  return run;
+}
+
+async function restoreMode() {
   const { mode } = await chrome.storage.local.get("mode");
   cachedMode = MODES[mode] ? mode : DEFAULT_MODE;
   modeReady = true;
   await chrome.storage.local.set({ mode: cachedMode });
-  await chrome.contextMenus.removeAll();
-  await chrome.contextMenus.create({
+  await updateTooltip(cachedMode);
+}
+
+function removeAllMenus() {
+  return new Promise((resolve) => {
+    chrome.contextMenus.removeAll(() => {
+      void chrome.runtime.lastError;
+      resolve();
+    });
+  });
+}
+
+function createMenuItem(props) {
+  return new Promise((resolve) => {
+    chrome.contextMenus.create(props, () => {
+      if (!chrome.runtime.lastError) {
+        resolve();
+        return;
+      }
+      const update = {};
+      if (props.title != null) update.title = props.title;
+      if (props.checked != null) update.checked = props.checked;
+      if (props.contexts) update.contexts = props.contexts;
+      if (props.parentId) update.parentId = props.parentId;
+      chrome.contextMenus.update(props.id, update, () => {
+        void chrome.runtime.lastError;
+        resolve();
+      });
+    });
+  });
+}
+
+async function installMenus() {
+  await restoreMode();
+  await removeAllMenus();
+  await createMenuItem({
     id: "grouping_mode",
     title: "Grouping mode",
     contexts: ["action"],
   });
   for (const [id, { title }] of Object.entries(MODES)) {
-    await chrome.contextMenus.create({
+    await createMenuItem({
       id,
       parentId: "grouping_mode",
       type: "radio",
@@ -96,7 +141,6 @@ async function setupMenus() {
       contexts: ["action"],
     });
   }
-  await updateTooltip(cachedMode);
 }
 
 async function setMode(mode) {
