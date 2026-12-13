@@ -1,10 +1,14 @@
 {
   "manifest_version": 3,
   "name": "Group Four",
-  "version": "1.1.0",
-  "description": "One-click tab grouping from tab titles, locally.",
-  "minimum_chrome_version": "89",
-  "permissions": ["tabs", "tabGroups", "storage", "contextMenus"],
+  "version": "1.2.0",
+  "description": "One-click tab grouping from titles, hostnames, and URL paths, on this device.",
+  "minimum_chrome_version": "116",
+  "permissions": ["tabs", "tabGroups", "storage", "contextMenus", "alarms", "offscreen"],
+  "content_security_policy": {
+    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'"
+  },
+  "host_permissions": ["http://127.0.0.1:47321/*"],
   "background": {
     "service_worker": "background.js"
   },

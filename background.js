@@ -1,4 +1,4 @@
-importScripts("group.js");
+importScripts("group.js", "embed-cache.js", "snapshot-queue.js");
 
 const DEFAULT_MODE = "ungrouped_only";
 const COLORS = [
@@ -51,6 +51,12 @@ let cachedMode = DEFAULT_MODE;
 let modeReady = false;
 
 const RESULT_HOLD_MS = 700;
+const TAB_LOG_ALARM = "tab-log";
+const TAB_LOG_URL = "http://127.0.0.1:47321/v1/snapshots";
+const TAB_LOG_LIMIT = 40;
+const FLUSH_TIMEOUT_MS = 1500;
+
+let logChain = Promise.resolve();
 
 const RESULT_BORDERS = {
   green: "rgb(22, 163, 74)",
@@ -60,10 +66,18 @@ const RESULT_BORDERS = {
 
 chrome.runtime.onInstalled.addListener(() => {
   void setupMenus();
+  void ensureTabLogAlarm();
+  scheduleFlush();
 });
 
 chrome.runtime.onStartup.addListener(() => {
   void restoreMode();
+  void ensureTabLogAlarm();
+  scheduleFlush();
+});
+
+chrome.alarms.onAlarm.addListener((alarm) => {
+  if (alarm.name === TAB_LOG_ALARM) void captureTimerSnapshot();
 });
 
 chrome.contextMenus.onClicked.addListener(async (info) => {
@@ -163,41 +177,139 @@ async function updateTooltip(mode) {
   await chrome.action.setTitle({ title: meta.tooltip });
 }
 
+function elapsed(start) {
+  return Math.round(performance.now() - start);
+}
+
+async function stageTimingEnabled() {
+  try {
+    const { stageTiming } = await chrome.storage.local.get("stageTiming");
+    return Boolean(stageTiming);
+  } catch {
+    return false;
+  }
+}
+
 async function groupCurrentWindow(windowId) {
   if (busy) return;
   busy = true;
   let result = "green";
+  let before = null;
+  let produced = null;
+  let privateWindow = false;
+  const timingOn = await stageTimingEnabled();
+  const totalStart = performance.now();
+  const marks = {
+    mode: "",
+    tabCount: 0,
+    captureMs: 0,
+    offscreenMs: 0,
+    embedMs: 0,
+    cacheHits: 0,
+    cacheMisses: 0,
+    fallback: false,
+    clusterMs: 0,
+    applyMs: 0,
+    persistMs: 0,
+  };
 
   try {
+    const win = await chrome.windows.get(windowId);
+    privateWindow = Boolean(win && win.incognito);
+    const captureStart = performance.now();
+    before = await captureWindow(windowId);
+    marks.captureMs = elapsed(captureStart);
     const activeMode = await getMode();
+    marks.mode = activeMode;
     startIconSpin();
     await refreshPersonalWords();
 
-    if (activeMode === "regroup_all") {
-      await ungroupWindow(windowId);
-    }
-
     const snapshot = await collectMergeSnapshot(windowId);
-    const { existing, ungrouped } = snapshot;
+    let { existing, ungrouped } = snapshot;
+    const existingTabs = existing.flatMap((group) => group.tabs);
+    marks.tabCount = existingTabs.length + ungrouped.length;
+    if (activeMode === "regroup_all") {
+      ungrouped = existingTabs.concat(ungrouped);
+      existing = [];
+    }
     if (!ungrouped.length || (!existing.length && ungrouped.length < 2)) {
       result = "grey";
       return;
     }
+    const toEmbed =
+      activeMode === "ungrouped_only" ? ungrouped : [...existingTabs, ...ungrouped];
+    const embedStats = await attachEmbeddings(toEmbed);
+    marks.offscreenMs = embedStats.offscreenMs;
+    marks.embedMs = embedStats.embedMs;
+    marks.cacheHits = embedStats.cacheHits;
+    marks.cacheMisses = embedStats.cacheMisses;
+    marks.fallback = embedStats.fallback;
+    const clusterStart = performance.now();
     const groups = mergeIntoExisting(existing, ungrouped, {
       joinExisting: activeMode === "merge_smart",
     });
-    await applyMergeGroups(
+    marks.clusterMs = elapsed(clusterStart);
+    const applyStart = performance.now();
+    const applied = await applyMergeGroups(
       windowId,
       groups,
       new Set(ungrouped.map((tab) => tab.id)),
-      new Set(existing.map((group) => group.keepId))
+      new Set(existing.map((group) => group.keepId)),
+      activeMode !== "regroup_all"
     );
+    produced = applied.groups;
+    if (applied.requested > applied.created) result = "red";
+    marks.applyMs = elapsed(applyStart);
   } catch (error) {
     console.error("Group Four failed:", error);
     result = "red";
   } finally {
-    await showIconResult(result);
-    busy = false;
+    const persistStart = performance.now();
+    try {
+      if (before && !privateWindow) {
+        await persistSnapshot({
+          id: crypto.randomUUID(),
+          at: new Date().toISOString(),
+          reason: "group",
+          result,
+          windows: [before],
+          groups: produced,
+        });
+      }
+    } catch (error) {
+      console.error("Group Four snapshot failed:", error);
+    }
+    marks.persistMs = elapsed(persistStart);
+    try {
+      await showIconResult(result);
+    } catch (error) {
+      console.error("Group Four icon update failed:", error);
+    } finally {
+      busy = false;
+    }
+    scheduleFlush();
+    if (timingOn) {
+      const row = {
+        mode: marks.mode,
+        tabCount: marks.tabCount,
+        captureMs: marks.captureMs,
+        offscreenMs: marks.offscreenMs,
+        embedMs: marks.embedMs,
+        cacheHits: marks.cacheHits,
+        cacheMisses: marks.cacheMisses,
+        fallback: marks.fallback,
+        clusterMs: marks.clusterMs,
+        applyMs: marks.applyMs,
+        persistMs: marks.persistMs,
+        totalMs: elapsed(totalStart),
+      };
+      console.info("Group Four timing", row);
+      try {
+        await recordStageTiming(row);
+      } catch (error) {
+        console.error("Group Four timing store failed:", error);
+      }
+    }
   }
 }
 
@@ -214,6 +326,8 @@ async function refreshPersonalWords() {
   setPersonalWords(words);
 }
 
+const EMBED_TIMEOUT_MS = 25000;
+
 function tabPayload(tab) {
   let host = "";
   try {
@@ -226,7 +340,260 @@ function tabPayload(tab) {
     title: (tab.title || "").slice(0, 120),
     host,
     url: tab.url || "",
+    text: embeddingText(tab),
   };
+}
+
+let offscreenPromise = null;
+
+function ensureOffscreen() {
+  if (!offscreenPromise) {
+    offscreenPromise = openOffscreen().catch((error) => {
+      offscreenPromise = null;
+      throw error;
+    });
+  }
+  return offscreenPromise;
+}
+
+async function openOffscreen() {
+  const url = chrome.runtime.getURL("offscreen.html");
+  const contexts = await chrome.runtime.getContexts({
+    contextTypes: ["OFFSCREEN_DOCUMENT"],
+    documentUrls: [url],
+  });
+  if (contexts.length) return;
+  await chrome.offscreen.createDocument({
+    url: "offscreen.html",
+    reasons: ["WORKERS"],
+    justification: "Run the local tab embedding model.",
+  });
+}
+
+function embedTexts(texts, startedAt, stats) {
+  const id = crypto.randomUUID();
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let sent = false;
+    let timer = null;
+    const finish = (settle, value) => {
+      if (settled) return;
+      settled = true;
+      if (timer != null) clearTimeout(timer);
+      settle(value);
+    };
+    if (!maySendEmbed(startedAt, performance.now(), EMBED_TIMEOUT_MS, false)) {
+      finish(reject, new Error("embedding timed out"));
+      return;
+    }
+    const remaining = EMBED_TIMEOUT_MS - (performance.now() - startedAt);
+    timer = setTimeout(() => {
+      if (!sent) offscreenPromise = null;
+      try {
+        chrome.runtime.sendMessage({ type: "group-four-embed-cancel", id }, () => {
+          void chrome.runtime.lastError;
+        });
+      } catch {
+        // The offscreen document may already be gone.
+      }
+      finish(reject, new Error("embedding timed out"));
+    }, Math.max(0, remaining));
+    const offscreenStart = performance.now();
+    runEmbedDelivery({
+      startedAt,
+      now: () => performance.now(),
+      limitMs: EMBED_TIMEOUT_MS,
+      isSettled: () => settled,
+      setup: () => ensureOffscreen(),
+      send: () =>
+        new Promise((resolveSend, rejectSend) => {
+          sent = true;
+          if (stats) stats.offscreenMs = elapsed(offscreenStart);
+          chrome.runtime.sendMessage({ type: "group-four-embed", id, texts }, (response) => {
+            const lastError = chrome.runtime.lastError;
+            if (lastError) {
+              offscreenPromise = null;
+              rejectSend(new Error(lastError.message));
+              return;
+            }
+            if (!response || !response.ok || !Array.isArray(response.vectors)) {
+              rejectSend(new Error((response && response.error) || "embedding failed"));
+              return;
+            }
+            resolveSend(response.vectors);
+          });
+        }),
+    }).then(
+      (outcome) => {
+        if (outcome.clearOffscreen) offscreenPromise = null;
+        if (!outcome.sent) {
+          finish(reject, outcome.error || new Error("embedding timed out"));
+          return;
+        }
+        finish(resolve, outcome.vectors);
+      },
+      (error) => {
+        offscreenPromise = null;
+        finish(reject, error);
+      }
+    );
+  });
+}
+
+async function attachEmbeddings(tabs) {
+  const stats = {
+    offscreenMs: 0,
+    embedMs: 0,
+    cacheHits: 0,
+    cacheMisses: 0,
+    fallback: false,
+  };
+  if (!tabs.length) return stats;
+  const texts = tabs.map((tab) => tab.text || embeddingText(tab));
+  const plan = planEmbedding(texts, EMBED_MODEL_ID);
+  stats.cacheHits = plan.cacheHits;
+  stats.cacheMisses = plan.misses.length;
+  try {
+    let inferred = [];
+    if (plan.misses.length) {
+      const startedAt = performance.now();
+      inferred = await embedTexts(plan.misses, startedAt, stats);
+      stats.embedMs = Math.max(0, elapsed(startedAt) - stats.offscreenMs);
+    }
+    const vectors = plan.assemble(inferred);
+    if (!vectors || !vectorsReady(vectors, tabs.length)) {
+      stats.fallback = true;
+      return stats;
+    }
+    tabs.forEach((tab, index) => {
+      tab.vector = vectors[index];
+    });
+  } catch (error) {
+    stats.fallback = true;
+    console.warn("Group Four embeddings unavailable:", error);
+  }
+  return stats;
+}
+
+function isLoggable(tab) {
+  if (!tab || !tab.id || tab.id === chrome.tabs.TAB_ID_NONE) return false;
+  const url = tab.url || "";
+  return !SKIP_URL_PREFIXES.some((prefix) => url.startsWith(prefix));
+}
+
+async function captureWindow(windowId) {
+  const [tabs, groups] = await Promise.all([
+    chrome.tabs.query({ windowId }),
+    chrome.tabGroups.query({ windowId }),
+  ]);
+  const titles = new Map(groups.map((group) => [group.id, group.title || ""]));
+  return {
+    id: windowId,
+    tabs: tabs.filter(isLoggable).map((tab) => ({
+      id: tab.id,
+      title: (tab.title || "").slice(0, 300),
+      url: tab.url || "",
+      pinned: Boolean(tab.pinned),
+      groupTitle:
+        tab.groupId === chrome.tabGroups.TAB_GROUP_ID_NONE
+          ? ""
+          : titles.get(tab.groupId) || "",
+    })),
+  };
+}
+
+async function captureTimerSnapshot() {
+  const windows = await chrome.windows.getAll({ windowTypes: ["normal"] });
+  const captured = [];
+  for (const win of windows) {
+    if (win.incognito) continue;
+    captured.push({ ...(await captureWindow(win.id)), focused: Boolean(win.focused) });
+  }
+  if (!captured.some((win) => win.tabs.length)) return;
+  await enqueueSnapshot({
+    id: crypto.randomUUID(),
+    at: new Date().toISOString(),
+    reason: "timer",
+    windows: captured,
+    groups: null,
+  });
+}
+
+async function ensureTabLogAlarm() {
+  await chrome.alarms.create(TAB_LOG_ALARM, { periodInMinutes: 15 });
+}
+
+function enqueueLog(task) {
+  const run = logChain.then(task, task);
+  logChain = run.then(
+    () => {},
+    () => {}
+  );
+  return run;
+}
+
+async function persistSnapshot(snapshot) {
+  await enqueueLog(async () => {
+    const { tabLog = [] } = await chrome.storage.local.get("tabLog");
+    await chrome.storage.local.set({
+      tabLog: appendSnapshot(tabLog, snapshot, TAB_LOG_LIMIT),
+    });
+  });
+}
+
+function scheduleFlush() {
+  enqueueLog(flushTabLog);
+}
+
+async function enqueueSnapshot(snapshot) {
+  await persistSnapshot(snapshot);
+  scheduleFlush();
+}
+
+async function recordStageTiming(row) {
+  const { stageTimings = [] } = await chrome.storage.local.get("stageTimings");
+  await chrome.storage.local.set({
+    stageTimings: rememberStageTiming(stageTimings, row, STAGE_TIMING_LIMIT),
+  });
+}
+
+function abortAfter(ms) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), ms);
+  return {
+    signal: controller.signal,
+    done() {
+      clearTimeout(timer);
+    },
+  };
+}
+
+async function flushTabLog() {
+  const { tabLog = [] } = await chrome.storage.local.get("tabLog");
+  if (!tabLog.length) return;
+  const abort = abortAfter(FLUSH_TIMEOUT_MS);
+  let response;
+  try {
+    response = await fetch(TAB_LOG_URL, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-group-four-log": "local",
+      },
+      body: JSON.stringify({ snapshots: tabLog }),
+      signal: abort.signal,
+    });
+  } catch {
+    return;
+  } finally {
+    abort.done();
+  }
+  if (!response.ok) return;
+  const sentIds = tabLog.map((snapshot) => snapshot.id);
+  const { tabLog: current = [] } = await chrome.storage.local.get("tabLog");
+  await chrome.storage.local.set({
+    tabLog: removeSentSnapshots(current, sentIds),
+  });
 }
 
 function isSkippable(tab) {
@@ -262,17 +629,6 @@ async function collectMergeSnapshot(windowId) {
     })
   );
   return { existing, ungrouped };
-}
-
-async function ungroupWindow(windowId) {
-  const tabs = await chrome.tabs.query({ windowId });
-  const ids = tabs
-    .filter(
-      (tab) =>
-        !isSkippable(tab) && tab.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE
-    )
-    .map((tab) => tab.id);
-  if (ids.length) await chrome.tabs.ungroup(ids);
 }
 
 function groupKindName(name) {
@@ -332,52 +688,51 @@ async function tryGroupTabs(options) {
   }
 }
 
-async function applyMergeGroups(windowId, groups, validIds, existingIds) {
+async function applyMergeGroups(windowId, groups, validIds, existingIds, protectManual) {
   const remaining = new Set(validIds);
   const byId = await loadTabMap(windowId);
   const packed = [];
+  const applied = [];
+  let requested = 0;
+  let created = 0;
   for (const group of groups) {
-    const requested = [
+    const wanted = [
       ...new Set((group.ids || []).map(Number).filter((id) => remaining.has(id))),
     ];
-    const ids = stillEligible(byId, requested, false);
+    const ids = stillEligible(byId, wanted, protectManual);
     if (!ids.length) continue;
 
     const keepId = Number(group.keepId);
     const reuse =
       group.keepId != null && Number.isInteger(keepId) && existingIds.has(keepId);
-    if (reuse) {
-      const grouped = await tryGroupTabs({ tabIds: ids, groupId: keepId });
-      if (grouped == null) continue;
-      const size = await applyGroupStyle(keepId, group, ids.length);
-      markGrouped(byId, ids, keepId);
-      packed.push({
-        id: keepId,
-        kind: group.kind || groupKindName(group.name),
-        size,
-      });
-      existingIds.delete(keepId);
-    } else {
-      if (ids.length < 2 && group.name !== "Misc") continue;
-      if (!ids.length) continue;
-      const groupId = await tryGroupTabs({
-        tabIds: ids,
-        createProperties: { windowId },
-      });
-      if (groupId == null) continue;
-      const size = await applyGroupStyle(groupId, group, ids.length);
-      markGrouped(byId, ids, groupId);
-      packed.push({
-        id: groupId,
-        kind: group.kind || groupKindName(group.name),
-        size,
-      });
-    }
+    if (!reuse && ids.length < 2 && group.name !== "Misc") continue;
+
+    requested += 1;
+    const groupId = reuse
+      ? await tryGroupTabs({ tabIds: ids, groupId: keepId })
+      : await tryGroupTabs({ tabIds: ids, createProperties: { windowId } });
+    if (groupId == null) continue;
+    created += 1;
+    const storedId = reuse ? keepId : groupId;
+    const size = await applyGroupStyle(storedId, group, ids.length);
+    markGrouped(byId, ids, storedId);
+    packed.push({
+      id: storedId,
+      kind: group.kind || groupKindName(group.name),
+      size,
+    });
+    applied.push({
+      name: group.name,
+      kind: group.kind || "",
+      ids: [...ids],
+    });
+    if (reuse) existingIds.delete(keepId);
     for (const id of ids) remaining.delete(id);
   }
   await packGroups(packed);
   await orderPackedGroupTabs(packed);
   await revealActiveGroup(windowId);
+  return { requested, created, groups: applied };
 }
 
 async function loadTabMap(windowId) {
@@ -568,3 +923,6 @@ function drawIcon(size, frame, border) {
   }
   return ctx.getImageData(0, 0, size, size);
 }
+
+void ensureTabLogAlarm();
+scheduleFlush();

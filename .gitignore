@@ -1,4 +1,8 @@
 .env
 .env.*
 .DS_Store
+.venv/
+node_modules/
+model/
 bench/fixtures/real/
+bench/models/
