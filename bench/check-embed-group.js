@@ -35,11 +35,20 @@ function rowsFrom(output, count) {
   return listed;
 }
 
+const BATCH = 8;
+
+function eligible(tab) {
+  if (tab.pinned) return false;
+  const url = tab.url || "";
+  return !["chrome://", "chrome-extension://", "about:", "edge://", "devtools://"].some((prefix) =>
+    url.startsWith(prefix)
+  );
+}
+
 async function embedAll(extractor, texts) {
   const vectors = [];
-  const size = 16;
-  for (let start = 0; start < texts.length; start += size) {
-    const chunk = texts.slice(start, start + size);
+  for (let start = 0; start < texts.length; start += BATCH) {
+    const chunk = texts.slice(start, start + BATCH);
     const output = await extractor(chunk, { pooling: "cls", normalize: true });
     vectors.push(...rowsFrom(output, chunk.length));
     if (typeof output.dispose === "function") output.dispose();
@@ -57,10 +66,22 @@ function isMiscName(name) {
 }
 
 function copyTabs(tabs, byText) {
-  return withHost(tabs).map((tab) => ({
-    ...tab,
-    vector: byText.get(embeddingText(tab)),
-  }));
+  return withHost(tabs)
+    .filter(eligible)
+    .map((tab) => ({
+      ...tab,
+      vector: byText.get(embeddingText(tab)),
+    }));
+}
+
+function usingPersonalWords(fixture, fn) {
+  const titles = (fixture.tabs || []).map((tab) => tab.title || "");
+  G.setPersonalWords(G.learnPersonalWords(titles));
+  try {
+    return fn();
+  } finally {
+    G.setPersonalWords([]);
+  }
 }
 
 function clusterOptions(spec, tabCount) {
@@ -74,9 +95,11 @@ function clusterOptions(spec, tabCount) {
 }
 
 function scoreCluster(fixture, byText, spec) {
-  const tabs = copyTabs(fixture.tabs, byText);
-  const groups = G.clusterTabs(tabs, clusterOptions(spec, tabs.length));
-  return scoreFixture(fixture, groups);
+  return usingPersonalWords(fixture, () => {
+    const tabs = copyTabs(fixture.tabs, byText);
+    const groups = G.clusterTabs(tabs, clusterOptions(spec, tabs.length));
+    return scoreFixture(fixture, groups);
+  });
 }
 
 function holdOut(fixture, byText) {
@@ -131,15 +154,37 @@ function fullAssignment(existing, produced) {
   return [...byKeep.values(), ...fresh];
 }
 
+function scoreSplit(fixture, split, joinExisting) {
+  if (!split || !split.ungrouped.length || !split.existing.length) return null;
+  return usingPersonalWords(fixture, () => {
+    const produced = G.mergeIntoExisting(split.existing, split.ungrouped, { joinExisting });
+    return scoreFixture(fixture, fullAssignment(split.existing, produced));
+  });
+}
+
 function scoreMode(fixture, byText, joinExisting) {
-  const split = holdOut(fixture, byText);
-  if (!split.ungrouped.length || !split.existing.length) return null;
-  const produced = G.mergeIntoExisting(split.existing, split.ungrouped, { joinExisting });
-  return scoreFixture(fixture, fullAssignment(split.existing, produced));
+  return scoreSplit(fixture, holdOut(fixture, byText), joinExisting);
+}
+
+function orderSplit(fixture, byText) {
+  const tabs = copyTabs(fixture.tabs, byText);
+  const count = Math.floor(tabs.length / 2);
+  if (!count || count === tabs.length) return null;
+  return {
+    existing: [
+      {
+        keepId: 1000,
+        name: "Open tabs",
+        color: "grey",
+        tabs: tabs.slice(0, count),
+      },
+    ],
+    ungrouped: tabs.slice(count),
+  };
 }
 
 function formatResult(result) {
-  return `f1 ${result.f1.toFixed(3)}  p ${result.precision.toFixed(3)}  r ${result.recall.toFixed(3)}  groups ${result.groups}/${result.refGroups}  frag ${result.fragmentation.toFixed(3)}  misc ${result.miscShare.toFixed(3)}`;
+  return `score ${result.score.toFixed(3)}  f1 ${result.f1.toFixed(3)}  p ${result.precision.toFixed(3)}  r ${result.recall.toFixed(3)}  groups ${result.groups}/${result.refGroups}  frag ${result.fragmentation.toFixed(3)}  misc ${result.miscShare.toFixed(3)}`;
 }
 
 function growingCap(tabCount) {
@@ -178,10 +223,10 @@ function candidates() {
   return specs;
 }
 
-function evaluate(fixtures, byText, spec) {
+function evaluate(fixtures, spec) {
   return fixtures.map((fixture) => ({
     fixture,
-    result: scoreCluster(fixture, byText, spec),
+    result: scoreCluster(fixture, fixture.vectors, spec),
   }));
 }
 
@@ -210,22 +255,29 @@ async function main() {
   env.allowLocalModels = true;
   const started = Date.now();
   const extractor = await pipeline("feature-extraction", MODEL, { dtype: "q8" });
-  const unique = [];
-  const seen = new Set();
+  let texts = 0;
   for (const fixture of fixtures) {
+    const byText = new Map();
+    const pending = [];
     for (const tab of withHost(fixture.tabs)) {
       const text = embeddingText(tab);
-      if (seen.has(text)) continue;
-      seen.add(text);
-      unique.push(text);
+      if (!text || byText.has(text) || pending.includes(text)) continue;
+      pending.push(text);
     }
+    const encoded = await embedAll(extractor, pending);
+    pending.forEach((text, index) => byText.set(text, encoded[index]));
+    fixture.vectors = byText;
+    texts += pending.length;
   }
-  const encoded = await embedAll(extractor, unique);
-  const byText = new Map(unique.map((text, index) => [text, encoded[index]]));
   const embedMs = Date.now() - started;
   const synthetic = fixtures.filter((fixture) => fixture.source === "synthetic");
   const real = fixtures.filter((fixture) => fixture.source === "real");
-  console.log(`embed ${embedMs} ms  texts ${unique.length}`);
+  console.log(
+    `path per-window  batch ${BATCH}  deduped inside each window  synthetic ${synthetic.length}  real ${real.length}`
+  );
+  console.log("real windows are development data already inspected, not a fresh holdout");
+  console.log(`embed ${embedMs} ms  texts ${texts}`);
+  console.log("reference-assisted: existing groups come from the reference, one tab held out of each activity");
   for (const mode of [
     { name: "regroup", join: null },
     { name: "ungrouped", join: false },
@@ -237,26 +289,45 @@ async function main() {
       for (const fixture of fixtures.filter((item) => item.source === source)) {
         const result =
           mode.join == null
-            ? scoreCluster(fixture, byText, null)
-            : scoreMode(fixture, byText, mode.join);
+            ? scoreCluster(fixture, fixture.vectors, null)
+            : scoreMode(fixture, fixture.vectors, mode.join);
         if (!result) continue;
         rows.push({ fixture, result });
         console.log(`  ${fixture.source}/${fixture.file}  tabs ${fixture.tabs.length}  ${formatResult(result)}`);
       }
       console.log(
-        `  ${source}  windows ${rows.length}  f1 ${meanOf(rows, "f1").toFixed(3)}  p ${meanOf(rows, "precision").toFixed(3)}  r ${meanOf(rows, "recall").toFixed(3)}  frag ${meanOf(rows, "fragmentation").toFixed(3)}  misc ${meanOf(rows, "miscShare").toFixed(3)}`
+        `  ${source}  windows ${rows.length}  score ${meanOf(rows, "score").toFixed(3)}  f1 ${meanOf(rows, "f1").toFixed(3)}  p ${meanOf(rows, "precision").toFixed(3)}  r ${meanOf(rows, "recall").toFixed(3)}  frag ${meanOf(rows, "fragmentation").toFixed(3)}  misc ${meanOf(rows, "miscShare").toFixed(3)}`
+      );
+    }
+  }
+  console.log("order-based: first half of eligible tabs, in file order, is one existing group; pinned tabs are skipped");
+  for (const mode of [
+    { name: "ungrouped", join: false },
+    { name: "adjust", join: true },
+  ]) {
+    console.log(`order ${mode.name}`);
+    for (const source of ["synthetic", "real"]) {
+      const rows = [];
+      for (const fixture of fixtures.filter((item) => item.source === source)) {
+        const result = scoreSplit(fixture, orderSplit(fixture, fixture.vectors), mode.join);
+        if (!result) continue;
+        rows.push({ fixture, result });
+        console.log(`  ${fixture.source}/${fixture.file}  tabs ${fixture.tabs.length}  ${formatResult(result)}`);
+      }
+      console.log(
+        `  ${source}  windows ${rows.length}  score ${meanOf(rows, "score").toFixed(3)}  f1 ${meanOf(rows, "f1").toFixed(3)}  p ${meanOf(rows, "precision").toFixed(3)}  r ${meanOf(rows, "recall").toFixed(3)}  frag ${meanOf(rows, "fragmentation").toFixed(3)}  misc ${meanOf(rows, "miscShare").toFixed(3)}`
       );
     }
   }
 
   const specs = candidates();
-  const baseRows = evaluate(synthetic, byText, null);
+  const baseRows = evaluate(synthetic, null);
   const baseSmall = smallFrag(baseRows);
   const baseSynth = meanOf(baseRows, "f1");
   let best = null;
   console.log("sweep");
   for (const spec of specs) {
-    const rows = evaluate(synthetic, byText, spec);
+    const rows = evaluate(synthetic, spec);
     const synthF1 = meanOf(rows, "f1");
     const frag = smallFrag(rows);
     const eligible = frag <= baseSmall + 1e-9;
@@ -266,8 +337,8 @@ async function main() {
     if (!eligible) continue;
     if (!best || synthF1 > best.synthF1) best = { spec, synthF1, frag };
   }
-  const realBase = evaluate(real, byText, null);
-  const realBest = evaluate(real, byText, best.spec);
+  const realBase = evaluate(real, null);
+  const realBest = evaluate(real, best.spec);
   const baseF1 = meanOf(realBase, "f1");
   const bestF1 = meanOf(realBest, "f1");
   const baseFrag = meanOf(realBase, "fragmentation");
