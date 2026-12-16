@@ -40,13 +40,30 @@
         margin: 1rem 0 0;
         padding-left: 1.2rem;
       }
+      .actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.75rem;
+        margin: 1.25rem 0 0;
+      }
+      button {
+        font: inherit;
+        font-size: 1.15rem;
+      }
     </style>
   </head>
   <body>
     <h1>Group Four</h1>
     <p>Grouping runs on this device. The model reads each tab's title, hostname, and URL path. No API key.</p>
-    <p>Right-click the toolbar icon to switch grouping mode, then click the icon to group the current window.</p>
-    <p>A local queue stores tab titles and full URLs, then tries to send them to 127.0.0.1:47321 when that collector is running.</p>
+    <p>Click the icon to choose a mode, group this window, and undo. Right-click the icon to switch mode from the menu.</p>
+    <label>
+      <input id="diagnostics" type="checkbox" />
+      <span>Titles, hostnames, and URL paths can be kept on this computer and sent to a local collector. Full query strings are not stored.</span>
+    </label>
+    <div class="actions">
+      <button type="button" id="delete-snapshots">Delete stored snapshots</button>
+      <button type="button" id="clear-words">Clear learned words</button>
+    </div>
     <label>
       <input id="stage-timing" type="checkbox" />
       <span>Log stage timings in the service worker console.</span>

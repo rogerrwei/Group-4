@@ -2,20 +2,27 @@
 # Paste into Terminal: curl -fsSL https://iamroger.space/work/group-four/install.sh | bash
 set -euo pipefail
 
+VERSION="1.2.0"
+PACKAGE_URL="https://github.com/RizzyRoger/Group-4/releases/download/v${VERSION}/group-four-${VERSION}.zip"
+
 DEST="${HOME}/Library/Application Support/Group Four"
 EXT="${DEST}/extension"
 STAGE="$(mktemp -d)"
 trap 'rm -rf "${STAGE}"' EXIT
 
 echo "Downloading Group Four…"
-curl -fsSL "https://github.com/RizzyRoger/Group-4/archive/refs/heads/main.tar.gz" -o "${STAGE}/src.tar.gz"
-tar -xzf "${STAGE}/src.tar.gz" -C "${STAGE}"
-MANIFEST="$(find "${STAGE}" -name manifest.json -print -quit)"
-if [[ -z "${MANIFEST}" ]]; then
-  echo "The download did not include manifest.json."
+if ! curl -fsSL "${PACKAGE_URL}" -o "${STAGE}/group-four.zip"; then
+  echo "The Group Four package is missing. Nothing was installed."
   exit 1
 fi
-SRC="$(dirname "${MANIFEST}")"
+
+unzip -q "${STAGE}/group-four.zip" -d "${STAGE}/pkg"
+SRC="${STAGE}/pkg"
+if [[ ! -f "${SRC}/manifest.json" || ! -f "${SRC}/model/onnx/model_quantized.onnx" || ! -f "${SRC}/node_modules/onnxruntime-web/dist/ort-wasm-simd-threaded.asyncify.wasm" || ! -f "${SRC}/node_modules/onnxruntime-web/dist/ort-wasm-simd-threaded.asyncify.mjs" ]]; then
+  echo "The Group Four package is missing the model or the ONNX runtime. Nothing was installed."
+  exit 1
+fi
+
 rm -rf "${EXT}"
 mkdir -p "${EXT}"
 cp -R "${SRC}/." "${EXT}/"

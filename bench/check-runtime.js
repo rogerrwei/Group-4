@@ -239,7 +239,7 @@ function mergeChecks() {
   check("synthetic fixtures were compared", compared >= 1);
 }
 
-function loadBackground(chrome) {
+function loadBackground(chrome, extras) {
   const context = {
     console,
     URL,
@@ -251,7 +251,22 @@ function loadBackground(chrome) {
     clearInterval,
     queueMicrotask,
     AbortController,
-    fetch: async () => ({ ok: false }),
+    OffscreenCanvas: class {
+      constructor() {}
+      getContext() {
+        return {
+          fillRect() {},
+          strokeRect() {},
+          fillStyle: "",
+          strokeStyle: "",
+          lineWidth: 0,
+          getImageData() {
+            return {};
+          },
+        };
+      }
+    },
+    fetch: (extras && extras.fetch) || (async () => ({ ok: false })),
     chrome,
   };
   context.globalThis = context;
@@ -266,22 +281,50 @@ function loadBackground(chrome) {
   return context;
 }
 
+function sessionStore(data) {
+  const stored = data || {};
+  if (!stored.undoByWindow) stored.undoByWindow = {};
+  return {
+    stored,
+    api: {
+      get: async (keys) => {
+        if (!keys) return { ...stored };
+        if (typeof keys === "string") return { [keys]: stored[keys] };
+        if (Array.isArray(keys)) {
+          const out = {};
+          for (const key of keys) out[key] = stored[key];
+          return out;
+        }
+        return { ...stored };
+      },
+      set: async (values) => Object.assign(stored, values),
+      remove: async (key) => {
+        delete stored[key];
+      },
+    },
+  };
+}
+
 function mockChrome(tabs, groupImpl) {
   const calls = [];
   const listener = () => {};
+  const session = sessionStore();
   const chrome = {
     tabs: {
       TAB_ID_NONE: -1,
       query: async (info) => {
-        if (info && info.active) return [];
-        if (info && info.groupId != null) return [];
-        return tabs.filter((tab) => tab.windowId === info.windowId);
+        if (!info) return tabs.slice();
+        if (info.active) return tabs.filter((tab) => tab.windowId === (info.windowId || tab.windowId)).slice(0, 1);
+        if (info.groupId != null) return tabs.filter((tab) => tab.groupId === info.groupId);
+        if (info.windowId != null) return tabs.filter((tab) => tab.windowId === info.windowId);
+        return tabs.slice();
       },
       group: async (options) => {
         calls.push(options.tabIds.slice());
         return groupImpl(options);
       },
       move: async () => {},
+      ungroup: async () => {},
     },
     tabGroups: {
       TAB_GROUP_ID_NONE: -1,
@@ -295,24 +338,37 @@ function mockChrome(tabs, groupImpl) {
         get: async () => ({ tabLog: [] }),
         set: async () => {},
       },
+      session: session.api,
+      onChanged: { addListener: listener },
     },
-    alarms: { create: async () => {}, onAlarm: { addListener: listener } },
+    alarms: { create: async () => {}, clear: async () => {}, onAlarm: { addListener: listener } },
     runtime: {
       onInstalled: { addListener: listener },
       onStartup: { addListener: listener },
+      onMessage: { addListener: listener },
       getContexts: async () => [],
+      lastError: null,
     },
-    contextMenus: { onClicked: { addListener: listener }, removeAll: (_cb) => {}, create: () => {} },
+    contextMenus: {
+      onClicked: { addListener: listener },
+      removeAll: (_cb) => {},
+      create: () => {},
+      update: (_id, _props, cb) => {
+        if (cb) cb();
+      },
+    },
     action: {
       onClicked: { addListener: listener },
       setBadgeText: () => {},
       setIcon: () => {},
       setTitle: async () => {},
+      setPopup: async () => {},
+      openPopup: async () => {},
     },
     windows: { get: async () => ({ incognito: false }) },
     offscreen: { createDocument: async () => {} },
   };
-  return { chrome, calls };
+  return { chrome, calls, stored: session.stored };
 }
 
 function plainTab(id, groupId) {
@@ -324,6 +380,418 @@ function plainTab(id, groupId) {
     windowId: 1,
     index: id,
   };
+}
+
+function privacyChrome(stored, tabs) {
+  const listener = () => {};
+  let alarm = false;
+  const chrome = {
+    tabs: {
+      TAB_ID_NONE: -1,
+      query: async () => tabs,
+    },
+    tabGroups: {
+      TAB_GROUP_ID_NONE: -1,
+      query: async () => [],
+    },
+    storage: {
+      local: {
+        get: async (keys) => {
+          if (typeof keys === "string") return { [keys]: stored[keys] };
+          if (Array.isArray(keys)) {
+            const out = {};
+            for (const key of keys) out[key] = stored[key];
+            return out;
+          }
+          return { ...stored };
+        },
+        set: async (values) => Object.assign(stored, values),
+      },
+      session: sessionStore(stored).api,
+      onChanged: { addListener: listener },
+    },
+    alarms: {
+      create: async () => {
+        alarm = true;
+      },
+      clear: async () => {
+        alarm = false;
+      },
+      onAlarm: { addListener: listener },
+    },
+    runtime: {
+      onInstalled: { addListener: listener },
+      onStartup: { addListener: listener },
+      onMessage: { addListener: listener },
+      getContexts: async () => [],
+      lastError: null,
+    },
+    contextMenus: {
+      onClicked: { addListener: listener },
+      removeAll: () => {},
+      create: () => {},
+      update: (_id, _props, cb) => {
+        if (cb) cb();
+      },
+    },
+    action: {
+      onClicked: { addListener: listener },
+      setBadgeText: () => {},
+      setIcon: () => {},
+      setTitle: async () => {},
+      setPopup: async () => {},
+      openPopup: async () => {},
+    },
+    windows: { get: async () => ({ incognito: false }), getAll: async () => [] },
+    offscreen: { createDocument: async () => {} },
+  };
+  return {
+    chrome,
+    alarmOn() {
+      return alarm;
+    },
+  };
+}
+
+async function privacyChecks() {
+  const stored = { diagnostics: false, tabLog: [{ id: "old" }], personalWords: [] };
+  const tabs = [
+    {
+      id: 1,
+      title: "secret notes secret@example.com",
+      url: "https://example.com/private?token=abc#frag",
+      incognito: true,
+      windowId: 1,
+      pinned: false,
+      groupId: -1,
+    },
+    {
+      id: 2,
+      title: "guitar notes guitar@example.com",
+      url: "https://example.com/lesson?q=1",
+      incognito: false,
+      windowId: 1,
+      pinned: false,
+      groupId: -1,
+    },
+  ];
+  let fetches = 0;
+  const harness = privacyChrome(stored, tabs);
+  const ctx = loadBackground(harness.chrome, {
+    fetch: async () => {
+      fetches += 1;
+      return { ok: true };
+    },
+  });
+  await ctx.syncTabLogAlarm();
+  check("the snapshot alarm stays off", harness.alarmOn() === false);
+  await ctx.refreshPersonalWords();
+  check(
+    "incognito titles are not learned",
+    stored.personalWords.includes("guitar") && !stored.personalWords.includes("secret")
+  );
+  await ctx.persistSnapshot({
+    id: "new",
+    at: "2026-12-14T00:00:00.000Z",
+    reason: "group",
+    windows: [],
+    groups: [],
+  });
+  await ctx.flushTabLog();
+  check(
+    "snapshots stay on this computer until diagnostics are on",
+    stored.tabLog.length === 1 && stored.tabLog[0].id === "old" && fetches === 0
+  );
+  stored.diagnostics = true;
+  await ctx.syncTabLogAlarm();
+  check("opting in starts the snapshot alarm", harness.alarmOn() === true);
+  const captured = await ctx.captureWindow(1);
+  check(
+    "stored addresses drop the query string",
+    captured.tabs.length === 2 &&
+      captured.tabs.every((tab) => !tab.url.includes("?") && !tab.url.includes("token") && !tab.url.includes("#")) &&
+      captured.tabs[1].url === "https://example.com/lesson"
+  );
+  await ctx.persistSnapshot({
+    id: "kept",
+    at: "2026-12-14T00:00:01.000Z",
+    reason: "group",
+    windows: [],
+    groups: [],
+  });
+  check("opting in stores a snapshot", stored.tabLog.some((row) => row.id === "kept"));
+  await ctx.flushTabLog();
+  check("opting in sends the stored snapshots", fetches === 1 && stored.tabLog.length === 0);
+}
+
+function undoPlanChecks(ctx) {
+  const saved = {
+    windowId: 1,
+    tabs: [
+      { id: 1, index: 0, pinned: false, groupId: null },
+      { id: 2, index: 1, pinned: false, groupId: 9 },
+      { id: 3, index: 2, pinned: false, groupId: 9 },
+      { id: 4, index: 3, pinned: true, groupId: null },
+    ],
+    groups: [{ id: 9, title: "School", color: "blue", collapsed: true }],
+  };
+  const live = new Map([
+    [1, { id: 1, windowId: 1 }],
+    [2, { id: 2, windowId: 1 }],
+    [3, { id: 3, windowId: 2 }],
+  ]);
+  const plan = ctx.planUndo(saved, live);
+  check("undo leaves closed and moved tabs alone", plan.missing === 1 && plan.moved === 1);
+  check("undo ungroups tabs that were loose", plan.ungroup.join(",") === "1");
+  check(
+    "undo restores the group that is still in the window",
+    plan.groups.length === 1 && plan.groups[0].tabIds.join(",") === "2" && plan.groups[0].title === "School" && plan.groups[0].collapsed === true
+  );
+  check(
+    "undo orders unpinned tabs and skips pinned ones",
+    plan.order.map((tab) => tab.id).join(",") === "1,2"
+  );
+}
+
+async function undoApplyChecks() {
+  const removed = [];
+  const created = [];
+  const grouped = [];
+  const ungrouped = [];
+  const listener = () => {};
+  const stored = {
+    undoByWindow: {
+      1: {
+        windowId: 1,
+        opId: "op-1",
+        state: "completed",
+        mutated: true,
+        layout: {
+          windowId: 1,
+          tabs: [
+            { id: 1, index: 0, pinned: false, groupId: null },
+            { id: 2, index: 1, pinned: false, groupId: 9 },
+          ],
+          groups: [{ id: 9, title: "School", color: "blue", collapsed: true }],
+        },
+      },
+    },
+  };
+  const chrome = {
+    tabs: {
+      TAB_ID_NONE: -1,
+      query: async () => [
+        { id: 1, windowId: 1, index: 4, pinned: false, groupId: 3 },
+        { id: 2, windowId: 1, index: 5, pinned: false, groupId: 3 },
+      ],
+      ungroup: async (ids) => {
+        ungrouped.push(ids.slice());
+      },
+      group: async (options) => {
+        grouped.push(options);
+        return options.groupId || 40;
+      },
+      move: async () => {},
+      remove: async (ids) => {
+        removed.push(ids);
+      },
+      create: async (options) => {
+        created.push(options);
+        return { id: 99 };
+      },
+    },
+    tabGroups: {
+      TAB_GROUP_ID_NONE: -1,
+      get: async (id) => {
+        if (id === 9) return { id, title: "School", color: "blue", collapsed: true };
+        throw new Error("missing group");
+      },
+      update: async () => {},
+      query: async () => [],
+    },
+    storage: {
+      local: {
+        get: async (keys) => {
+          if (typeof keys === "string") return { [keys]: stored[keys] };
+          return {};
+        },
+        set: async () => {},
+      },
+      session: {
+        get: async (keys) => {
+          if (typeof keys === "string") return { [keys]: stored[keys] };
+          return { undoByWindow: stored.undoByWindow };
+        },
+        remove: async (key) => {
+          delete stored[key];
+        },
+        set: async (values) => Object.assign(stored, values),
+      },
+      onChanged: { addListener: listener },
+    },
+    alarms: { create: async () => {}, clear: async () => {}, onAlarm: { addListener: listener } },
+    runtime: {
+      onInstalled: { addListener: listener },
+      onStartup: { addListener: listener },
+      onMessage: { addListener: listener },
+      getContexts: async () => [],
+      lastError: null,
+    },
+    contextMenus: {
+      onClicked: { addListener: listener },
+      removeAll: () => {},
+      create: () => {},
+      update: (_id, _props, cb) => {
+        if (cb) cb();
+      },
+    },
+    action: {
+      onClicked: { addListener: listener },
+      setBadgeText: () => {},
+      setIcon: () => {},
+      setTitle: async () => {},
+      setPopup: async () => {},
+      openPopup: async () => {},
+    },
+    windows: { get: async () => ({ incognito: false }) },
+    offscreen: { createDocument: async () => {} },
+  };
+  const ctx = loadBackground(chrome);
+  const result = await ctx.undoLastGrouping(1);
+  check("undo does not close or create tabs", removed.length === 0 && created.length === 0);
+  check("undo ungroups the loose tab and restores the old group", ungrouped[0].join(",") === "1" && grouped[0].groupId === 9 && grouped[0].tabIds.join(",") === "2");
+  check("undo says what it restored", result.ok === true && result.message.startsWith("Restored the previous groups."));
+  check("undo can run once", (await ctx.undoLastGrouping(1)).message === "Nothing to undo.");
+}
+
+async function recoveryChecks() {
+  const none = -1;
+  const tabs = [plainTab(1, none), plainTab(2, none), plainTab(3, none), plainTab(4, none)];
+  const groups = [
+    { name: "One", ids: [1, 2] },
+    { name: "Two", ids: [3, 4] },
+  ];
+
+  async function throwDuring(hookName) {
+    const harness = mockChrome(tabs, async () => 41);
+    const ctx = loadBackground(harness.chrome);
+    ctx.groupFourTestHooks = {
+      [hookName]: async () => {
+        throw new Error(hookName);
+      },
+    };
+    let thrown = false;
+    try {
+      await ctx.applyGroupsWithRecovery(1, groups, new Set([1, 2, 3, 4]), new Set(), false, {});
+    } catch {
+      thrown = true;
+    }
+    const rec = await ctx.getRecovery(1);
+    const mutated = Boolean(rec && rec.mutated);
+    const message = ctx.outcomeMessage({
+      result: "red",
+      applied: { created: mutated ? 1 : 0, requested: 2, mutated },
+    });
+    return { thrown, rec, mutated, message, undo: await ctx.hasUndo(1) };
+  }
+
+  const before = await throwDuring("beforeFirstGroup");
+  check("throw before the first group is reported", before.thrown);
+  check("throw before the first group does not claim a move", before.message.includes("stayed as they were"));
+  check("throw before the first group has no undo", before.undo === false);
+
+  for (const hook of ["afterFirstGroup", "duringStyle", "duringMove", "duringReveal"]) {
+    const row = await throwDuring(hook);
+    check(`throw during ${hook} keeps recovery`, row.thrown && row.mutated && row.undo);
+    check(`throw during ${hook} does not claim no change`, row.message.includes("may have moved") && !row.message.includes("stayed as they were"));
+  }
+
+  const previewHarness = mockChrome(tabs, async () => 41);
+  const preview = loadBackground(previewHarness.chrome);
+  preview.groupFourTestHooks = {
+    afterFirstGroup: async () => {
+      throw new Error("preview apply");
+    },
+  };
+  const previewResult = await preview.applyStoredPlan({
+    windowId: 1,
+    groups,
+    validIds: [1, 2, 3, 4],
+    existingIds: [],
+    protectManual: false,
+    fallback: false,
+    mode: "regroup_all",
+  });
+  check(
+    "preview apply keeps recovery after a mid-apply throw",
+    previewResult.result === "red" &&
+      previewResult.undo === true &&
+      previewResult.message.includes("may have moved") &&
+      (await preview.hasUndo(1)) === true
+  );
+
+  const twoTabs = [...tabs, { ...plainTab(11, none), windowId: 2 }, { ...plainTab(12, none), windowId: 2 }];
+  const two = mockChrome(twoTabs, async () => 41);
+  const ctxTwo = loadBackground(two.chrome);
+  await ctxTwo.prepareRecovery(1, {
+    windowId: 1,
+    tabs: [{ id: 1, index: 0, pinned: false, groupId: null }],
+    groups: [],
+  });
+  await ctxTwo.patchRecovery(1, { mutated: true, state: "completed" });
+  await ctxTwo.prepareRecovery(2, {
+    windowId: 2,
+    tabs: [{ id: 11, index: 0, pinned: false, groupId: null }],
+    groups: [],
+  });
+  await ctxTwo.patchRecovery(2, { mutated: true, state: "completed" });
+  await ctxTwo.undoLastGrouping(2);
+  check("undo in one window leaves the other recovery", (await ctxTwo.hasUndo(1)) === true && (await ctxTwo.hasUndo(2)) === false);
+
+  ctxTwo.setWindowBusy(1, true);
+  check("a busy window does not busy the other", ctxTwo.windowBusy(1) === true && ctxTwo.windowBusy(2) === false);
+  const blockedGroup = await ctxTwo.groupCurrentWindow(1);
+  const blockedUndo = await ctxTwo.undoLastGrouping(1);
+  check("grouping waits on the same window", blockedGroup.result === "busy");
+  check("undo waits on the same window", blockedUndo.result === "busy");
+  check("the other window can still undo", (await ctxTwo.undoLastGrouping(2)).message === "Nothing to undo.");
+
+  let moves = 0;
+  const retryChrome = mockChrome(tabs, async (options) => options.groupId || 40);
+  retryChrome.chrome.tabs.query = async () => [
+    { id: 1, windowId: 1, index: 4, pinned: false, groupId: 3 },
+    { id: 2, windowId: 1, index: 5, pinned: false, groupId: 3 },
+  ];
+  retryChrome.chrome.tabs.ungroup = async () => {};
+  retryChrome.chrome.tabs.move = async () => {
+    moves += 1;
+    throw new Error("move failed");
+  };
+  retryChrome.chrome.tabGroups.get = async (id) => {
+    if (id === 9) return { id, title: "School", color: "blue", collapsed: true };
+    throw new Error("missing group");
+  };
+  retryChrome.stored.undoByWindow = {
+    1: {
+      windowId: 1,
+      opId: "op-fail",
+      state: "completed",
+      mutated: true,
+      layout: {
+        windowId: 1,
+        tabs: [
+          { id: 1, index: 0, pinned: false, groupId: null },
+          { id: 2, index: 1, pinned: false, groupId: 9 },
+        ],
+        groups: [{ id: 9, title: "School", color: "blue", collapsed: true }],
+      },
+    },
+  };
+  const retry = loadBackground(retryChrome.chrome);
+  const firstUndo = await retry.undoLastGrouping(1);
+  check("undo move failure keeps the record", firstUndo.ok === false && firstUndo.undo === true && (await retry.hasUndo(1)) === true);
+  const secondUndo = await retry.undoLastGrouping(1);
+  check("undo can retry after a move failure", secondUndo.ok === false && secondUndo.undo === true && moves === 4);
 }
 
 async function applyChecks() {
@@ -396,6 +864,32 @@ async function main() {
   queueChecks();
   await batchChecks();
   await applyChecks();
+  await privacyChecks();
+  const loaded = loadBackground(mockChrome([], async () => 1).chrome);
+  undoPlanChecks(loaded);
+  const described = loaded.describeGroups([
+    { name: "School", ids: [1, 2, 3] },
+    { name: "Note", ids: [4] },
+    { name: "Misc", ids: [5] },
+  ]);
+  check(
+    "preview keeps real groups and a one-tab misc",
+    described.map((group) => `${group.name}:${group.count}`).join(",") === "School:3,Misc:1"
+  );
+  const sentence = loaded.previewMessage(
+    [
+      { name: "School", ids: [1, 2] },
+      { name: "Guitar", ids: [3, 4, 5] },
+    ],
+    true
+  );
+  check(
+    "preview names the groups before anything moves",
+    sentence.startsWith("This would make 2 groups: School, 2 tabs; Guitar, 3 tabs.") &&
+      sentence.includes("The model was unavailable")
+  );
+  await undoApplyChecks();
+  await recoveryChecks();
   mergeChecks();
   if (problems.length) {
     console.error(problems.join("\n"));

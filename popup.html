@@ -1,0 +1,141 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Group Four</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        --ink: rgb(18, 28, 45);
+        --paper: rgb(246, 247, 249);
+        --line: rgb(18, 28, 45);
+        --muted: rgb(70, 80, 96);
+        --fill: rgb(18, 28, 45);
+        --fill-ink: rgb(246, 247, 249);
+        --focus: rgb(76, 141, 255);
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --ink: rgb(236, 240, 246);
+          --paper: rgb(18, 28, 45);
+          --line: rgb(236, 240, 246);
+          --muted: rgb(186, 196, 212);
+          --fill: rgb(76, 141, 255);
+          --fill-ink: rgb(12, 18, 30);
+        }
+      }
+      * { box-sizing: border-box; }
+      body {
+        width: 22rem;
+        margin: 0;
+        padding: 0.9rem 1rem 1rem;
+        background: var(--paper);
+        color: var(--ink);
+        font: 15px/1.4 system-ui, sans-serif;
+      }
+      h1 {
+        margin: 0;
+        font-size: 1.15rem;
+        font-weight: 650;
+        letter-spacing: -0.02em;
+      }
+      .mark {
+        display: flex;
+        gap: 0.25rem;
+        margin: 0.35rem 0 0.8rem;
+      }
+      .mark i {
+        width: 0.7rem;
+        height: 0.7rem;
+        display: block;
+      }
+      .mark i:nth-child(1) { background: rgb(76, 141, 255); }
+      .mark i:nth-child(2) { background: rgb(61, 220, 151); }
+      .mark i:nth-child(3) { background: rgb(192, 132, 252); }
+      .mark i:nth-child(4) { background: rgb(255, 176, 32); }
+      fieldset {
+        margin: 0 0 0.75rem;
+        padding: 0;
+        border: 0;
+      }
+      legend {
+        font-size: 0.8rem;
+        font-weight: 650;
+        margin-bottom: 0.35rem;
+      }
+      label {
+        display: flex;
+        gap: 0.5rem;
+        align-items: flex-start;
+        margin: 0.3rem 0;
+      }
+      input {
+        margin-top: 0.2rem;
+        flex: none;
+      }
+      p {
+        margin: 0 0 0.75rem;
+        color: var(--muted);
+      }
+      #preview {
+        margin: 0 0 0.75rem;
+        padding-left: 1.2rem;
+      }
+      #warning,
+      #status {
+        color: var(--ink);
+      }
+      #warning {
+        font-weight: 650;
+      }
+      button {
+        font: inherit;
+        width: 100%;
+        margin: 0 0 0.5rem;
+        padding: 0.55rem 0.75rem;
+        border: 1px solid var(--line);
+        background: transparent;
+        color: var(--ink);
+      }
+      button.primary {
+        background: var(--fill);
+        color: var(--fill-ink);
+        border-color: transparent;
+        font-weight: 650;
+      }
+      button:disabled {
+        opacity: 0.45;
+      }
+      :focus-visible {
+        outline: 2px solid var(--focus);
+        outline-offset: 2px;
+      }
+      .hint {
+        margin: 0.4rem 0 0;
+        font-size: 0.8rem;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>Group Four</h1>
+    <div class="mark" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
+    <fieldset>
+      <legend>What to group</legend>
+      <label><input type="radio" name="mode" value="ungrouped_only" checked /> Only ungrouped tabs</label>
+      <label><input type="radio" name="mode" value="merge_smart" /> Keep and adjust groups</label>
+      <label><input type="radio" name="mode" value="regroup_all" /> Regroup all tabs</label>
+    </fieldset>
+    <p id="help">Groups tabs that are not already in a group. Existing groups stay put.</p>
+    <p id="warning" hidden aria-live="polite">This replaces the groups already in this window.</p>
+    <label><input id="reorder" type="checkbox" checked /> Reorder tabs inside a group</label>
+    <label><input id="collapse" type="checkbox" checked /> Collapse groups after grouping</label>
+    <ul id="preview" hidden aria-label="Planned groups"></ul>
+    <button type="button" class="primary" id="group">Group tabs</button>
+    <button type="button" id="cancel" hidden>Cancel</button>
+    <p id="status" aria-live="polite"></p>
+    <button type="button" id="undo" disabled>Undo</button>
+    <label><input id="click-to-group" type="checkbox" /> Group when the icon is clicked</label>
+    <p class="hint">Pin Group Four from the puzzle menu if the icon is hidden. Alt+Shift+G opens this panel. Regroup shows the groups before it changes the window.</p>
+    <script src="popup.js"></script>
+  </body>
+</html>
