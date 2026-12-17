@@ -689,25 +689,29 @@ async function handleToolbarClick(tab) {
 }
 
 async function openControls() {
-  let opened = false;
+  const url = chrome.runtime.getURL("popup.html");
   try {
-    await chrome.tabs.create({ url: chrome.runtime.getURL("popup.html") });
-    opened = true;
+    const windows = await chrome.windows.getAll({ populate: true, windowTypes: ["popup"] });
+    const existing = windows.find((win) =>
+      (win.tabs || []).some((tab) => tab.url === url)
+    );
+    if (existing) {
+      await chrome.windows.update(existing.id, { focused: true });
+      return { opened: true };
+    }
+    await chrome.windows.create({
+      url,
+      type: "popup",
+      focused: true,
+      width: 400,
+      height: 580,
+    });
+    return { opened: true };
   } catch (error) {
-    console.error("Group Four controls tab failed:", error);
-  }
-  try {
-    await chrome.action.setPopup({ popup: "popup.html" });
-    await chrome.action.openPopup();
-    opened = true;
-  } catch {
-    // Chrome 116–126 may refuse openPopup; the controls tab is the fallback.
-  }
-  await syncActionPopup();
-  if (!opened) {
+    console.error("Group Four controls window failed:", error);
     await chrome.action.setTitle({ title: "Could not open Group Four controls." });
+    return { opened: false };
   }
-  return { opened };
 }
 
 async function diagnosticsEnabled() {

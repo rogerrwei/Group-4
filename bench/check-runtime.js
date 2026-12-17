@@ -367,7 +367,12 @@ function mockChrome(tabs, groupImpl) {
       setPopup: async () => {},
       openPopup: async () => {},
     },
-    windows: { get: async () => ({ incognito: false }) },
+    windows: {
+      get: async () => ({ incognito: false }),
+      getAll: async () => [],
+      create: async (info) => ({ id: 50, ...info }),
+      update: async (id, info) => ({ id, ...info }),
+    },
     offscreen: { createDocument: async () => {} },
   };
   return { chrome, calls, stored: session.stored };
@@ -550,6 +555,8 @@ async function actionPopupChecks() {
   function actionChrome(stored) {
     const popups = [];
     const created = [];
+    const windows = [];
+    const focused = [];
     const localSets = [];
     const harness = mockChrome([], async () => 1);
     harness.chrome.storage.local.get = async (keys) => {
@@ -568,14 +575,28 @@ async function actionPopupChecks() {
     harness.chrome.action.setPopup = async (info) => {
       popups.push(info.popup);
     };
-    harness.chrome.action.openPopup = async () => {
-      throw new Error("openPopup unavailable");
-    };
     harness.chrome.tabs.create = async (info) => {
       created.push(info.url);
       return { id: 99, url: info.url };
     };
-    return { chrome: harness.chrome, popups, created, localSets };
+    harness.chrome.windows.getAll = async () => windows.slice();
+    harness.chrome.windows.create = async (info) => {
+      const win = {
+        id: 50 + windows.length,
+        type: info.type || "normal",
+        tabs: [{ url: Array.isArray(info.url) ? info.url[0] : info.url }],
+      };
+      windows.push(win);
+      return win;
+    };
+    harness.chrome.windows.update = async (id, info) => {
+      focused.push({ id, ...info });
+      return { id, ...info };
+    };
+    harness.chrome.action.openPopup = async () => {
+      throw new Error("openPopup should not run");
+    };
+    return { chrome: harness.chrome, popups, created, windows, focused, localSets };
   }
 
   const absent = actionChrome({});
@@ -593,8 +614,17 @@ async function actionPopupChecks() {
   open.popups.length = 0;
   open.created.length = 0;
   await ctxOpen.openControls();
-  check("open controls opens the panel page", open.created.includes("chrome-extension://group-four/popup.html"));
-  check("open controls restores no popup", open.popups.at(-1) === "");
+  check(
+    "open controls opens a settings window",
+    open.windows.length === 1 &&
+      open.windows[0].type === "popup" &&
+      open.windows[0].tabs[0].url === "chrome-extension://group-four/popup.html"
+  );
+  check("open controls does not open a tab", open.created.length === 0);
+  check("open controls does not attach the toolbar popup", open.popups.length === 0);
+
+  await ctxOpen.openControls();
+  check("open controls reuses the existing window", open.windows.length === 1 && open.focused.at(-1).focused === true);
 
   const regroup = actionChrome({ mode: "regroup_all" });
   const ctxRegroup = loadBackground(regroup.chrome);
@@ -602,7 +632,7 @@ async function actionPopupChecks() {
   regroup.created.length = 0;
   await ctxRegroup.handleToolbarClick({ id: 1, windowId: 1 });
   check("regroup click does not persist a popup", regroup.popups.at(-1) === "" || regroup.popups.length === 0);
-  check("regroup click does not open the panel", !regroup.created.includes("chrome-extension://group-four/popup.html"));
+  check("regroup click does not open the panel", regroup.created.length === 0 && regroup.windows.length === 0);
 }
 
 async function applyChecks() {
