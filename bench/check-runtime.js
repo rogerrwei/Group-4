@@ -325,6 +325,7 @@ function mockChrome(tabs, groupImpl) {
       },
       move: async () => {},
       ungroup: async () => {},
+      create: async () => ({ id: 99 }),
     },
     tabGroups: {
       TAB_GROUP_ID_NONE: -1,
@@ -347,6 +348,7 @@ function mockChrome(tabs, groupImpl) {
       onStartup: { addListener: listener },
       onMessage: { addListener: listener },
       getContexts: async () => [],
+      getURL: (path) => "chrome-extension://group-four/" + path,
       lastError: null,
     },
     contextMenus: {
@@ -524,274 +526,83 @@ async function privacyChecks() {
   check("opting in sends the stored snapshots", fetches === 1 && stored.tabLog.length === 0);
 }
 
-function undoPlanChecks(ctx) {
-  const saved = {
-    windowId: 1,
-    tabs: [
-      { id: 1, index: 0, pinned: false, groupId: null },
-      { id: 2, index: 1, pinned: false, groupId: 9 },
-      { id: 3, index: 2, pinned: false, groupId: 9 },
-      { id: 4, index: 3, pinned: true, groupId: null },
-    ],
-    groups: [{ id: 9, title: "School", color: "blue", collapsed: true }],
-  };
-  const live = new Map([
-    [1, { id: 1, windowId: 1 }],
-    [2, { id: 2, windowId: 1 }],
-    [3, { id: 3, windowId: 2 }],
-  ]);
-  const plan = ctx.planUndo(saved, live);
-  check("undo leaves closed and moved tabs alone", plan.missing === 1 && plan.moved === 1);
-  check("undo ungroups tabs that were loose", plan.ungroup.join(",") === "1");
-  check(
-    "undo restores the group that is still in the window",
-    plan.groups.length === 1 && plan.groups[0].tabIds.join(",") === "2" && plan.groups[0].title === "School" && plan.groups[0].collapsed === true
-  );
-  check(
-    "undo orders unpinned tabs and skips pinned ones",
-    plan.order.map((tab) => tab.id).join(",") === "1,2"
-  );
-}
-
-async function undoApplyChecks() {
-  const removed = [];
-  const created = [];
-  const grouped = [];
-  const ungrouped = [];
-  const listener = () => {};
-  const stored = {
-    undoByWindow: {
-      1: {
-        windowId: 1,
-        opId: "op-1",
-        state: "completed",
-        mutated: true,
-        layout: {
-          windowId: 1,
-          tabs: [
-            { id: 1, index: 0, pinned: false, groupId: null },
-            { id: 2, index: 1, pinned: false, groupId: 9 },
-          ],
-          groups: [{ id: 9, title: "School", color: "blue", collapsed: true }],
-        },
-      },
-    },
-  };
-  const chrome = {
-    tabs: {
-      TAB_ID_NONE: -1,
-      query: async () => [
-        { id: 1, windowId: 1, index: 4, pinned: false, groupId: 3 },
-        { id: 2, windowId: 1, index: 5, pinned: false, groupId: 3 },
-      ],
-      ungroup: async (ids) => {
-        ungrouped.push(ids.slice());
-      },
-      group: async (options) => {
-        grouped.push(options);
-        return options.groupId || 40;
-      },
-      move: async () => {},
-      remove: async (ids) => {
-        removed.push(ids);
-      },
-      create: async (options) => {
-        created.push(options);
-        return { id: 99 };
-      },
-    },
-    tabGroups: {
-      TAB_GROUP_ID_NONE: -1,
-      get: async (id) => {
-        if (id === 9) return { id, title: "School", color: "blue", collapsed: true };
-        throw new Error("missing group");
-      },
-      update: async () => {},
-      query: async () => [],
-    },
-    storage: {
-      local: {
-        get: async (keys) => {
-          if (typeof keys === "string") return { [keys]: stored[keys] };
-          return {};
-        },
-        set: async () => {},
-      },
-      session: {
-        get: async (keys) => {
-          if (typeof keys === "string") return { [keys]: stored[keys] };
-          return { undoByWindow: stored.undoByWindow };
-        },
-        remove: async (key) => {
-          delete stored[key];
-        },
-        set: async (values) => Object.assign(stored, values),
-      },
-      onChanged: { addListener: listener },
-    },
-    alarms: { create: async () => {}, clear: async () => {}, onAlarm: { addListener: listener } },
-    runtime: {
-      onInstalled: { addListener: listener },
-      onStartup: { addListener: listener },
-      onMessage: { addListener: listener },
-      getContexts: async () => [],
-      lastError: null,
-    },
-    contextMenus: {
-      onClicked: { addListener: listener },
-      removeAll: () => {},
-      create: () => {},
-      update: (_id, _props, cb) => {
-        if (cb) cb();
-      },
-    },
-    action: {
-      onClicked: { addListener: listener },
-      setBadgeText: () => {},
-      setIcon: () => {},
-      setTitle: async () => {},
-      setPopup: async () => {},
-      openPopup: async () => {},
-    },
-    windows: { get: async () => ({ incognito: false }) },
-    offscreen: { createDocument: async () => {} },
-  };
-  const ctx = loadBackground(chrome);
-  const result = await ctx.undoLastGrouping(1);
-  check("undo does not close or create tabs", removed.length === 0 && created.length === 0);
-  check("undo ungroups the loose tab and restores the old group", ungrouped[0].join(",") === "1" && grouped[0].groupId === 9 && grouped[0].tabIds.join(",") === "2");
-  check("undo says what it restored", result.ok === true && result.message.startsWith("Restored the previous groups."));
-  check("undo can run once", (await ctx.undoLastGrouping(1)).message === "Nothing to undo.");
-}
-
-async function recoveryChecks() {
+async function busyWindowChecks() {
   const none = -1;
-  const tabs = [plainTab(1, none), plainTab(2, none), plainTab(3, none), plainTab(4, none)];
-  const groups = [
-    { name: "One", ids: [1, 2] },
-    { name: "Two", ids: [3, 4] },
-  ];
-
-  async function throwDuring(hookName) {
-    const harness = mockChrome(tabs, async () => 41);
-    const ctx = loadBackground(harness.chrome);
-    ctx.groupFourTestHooks = {
-      [hookName]: async () => {
-        throw new Error(hookName);
-      },
-    };
-    let thrown = false;
-    try {
-      await ctx.applyGroupsWithRecovery(1, groups, new Set([1, 2, 3, 4]), new Set(), false, {});
-    } catch {
-      thrown = true;
-    }
-    const rec = await ctx.getRecovery(1);
-    const mutated = Boolean(rec && rec.mutated);
-    const message = ctx.outcomeMessage({
-      result: "red",
-      applied: { created: mutated ? 1 : 0, requested: 2, mutated },
-    });
-    return { thrown, rec, mutated, message, undo: await ctx.hasUndo(1) };
-  }
-
-  const before = await throwDuring("beforeFirstGroup");
-  check("throw before the first group is reported", before.thrown);
-  check("throw before the first group does not claim a move", before.message.includes("stayed as they were"));
-  check("throw before the first group has no undo", before.undo === false);
-
-  for (const hook of ["afterFirstGroup", "duringStyle", "duringMove", "duringReveal"]) {
-    const row = await throwDuring(hook);
-    check(`throw during ${hook} keeps recovery`, row.thrown && row.mutated && row.undo);
-    check(`throw during ${hook} does not claim no change`, row.message.includes("may have moved") && !row.message.includes("stayed as they were"));
-  }
-
-  const previewHarness = mockChrome(tabs, async () => 41);
-  const preview = loadBackground(previewHarness.chrome);
-  preview.groupFourTestHooks = {
-    afterFirstGroup: async () => {
-      throw new Error("preview apply");
-    },
-  };
-  const previewResult = await preview.applyStoredPlan({
-    windowId: 1,
-    groups,
-    validIds: [1, 2, 3, 4],
-    existingIds: [],
-    protectManual: false,
-    fallback: false,
-    mode: "regroup_all",
-  });
-  check(
-    "preview apply keeps recovery after a mid-apply throw",
-    previewResult.result === "red" &&
-      previewResult.undo === true &&
-      previewResult.message.includes("may have moved") &&
-      (await preview.hasUndo(1)) === true
+  const two = mockChrome(
+    [
+      plainTab(1, none),
+      plainTab(2, none),
+      { ...plainTab(11, none), windowId: 2 },
+      { ...plainTab(12, none), windowId: 2 },
+    ],
+    async () => 41
   );
+  const ctx = loadBackground(two.chrome);
+  ctx.setWindowBusy(1, true);
+  check("a busy window does not busy the other", ctx.windowBusy(1) === true && ctx.windowBusy(2) === false);
+  const blocked = await ctx.groupCurrentWindow(1);
+  check("grouping waits on the same window", blocked.result === "busy");
+  const other = await ctx.groupCurrentWindow(2);
+  check("the other window can still group", other.result !== "busy");
+}
 
-  const twoTabs = [...tabs, { ...plainTab(11, none), windowId: 2 }, { ...plainTab(12, none), windowId: 2 }];
-  const two = mockChrome(twoTabs, async () => 41);
-  const ctxTwo = loadBackground(two.chrome);
-  await ctxTwo.prepareRecovery(1, {
-    windowId: 1,
-    tabs: [{ id: 1, index: 0, pinned: false, groupId: null }],
-    groups: [],
-  });
-  await ctxTwo.patchRecovery(1, { mutated: true, state: "completed" });
-  await ctxTwo.prepareRecovery(2, {
-    windowId: 2,
-    tabs: [{ id: 11, index: 0, pinned: false, groupId: null }],
-    groups: [],
-  });
-  await ctxTwo.patchRecovery(2, { mutated: true, state: "completed" });
-  await ctxTwo.undoLastGrouping(2);
-  check("undo in one window leaves the other recovery", (await ctxTwo.hasUndo(1)) === true && (await ctxTwo.hasUndo(2)) === false);
+async function actionPopupChecks() {
+  function actionChrome(stored) {
+    const popups = [];
+    const created = [];
+    const localSets = [];
+    const harness = mockChrome([], async () => 1);
+    harness.chrome.storage.local.get = async (keys) => {
+      if (typeof keys === "string") return { [keys]: stored[keys] };
+      if (Array.isArray(keys)) {
+        const out = {};
+        for (const key of keys) out[key] = stored[key];
+        return out;
+      }
+      return { ...stored };
+    };
+    harness.chrome.storage.local.set = async (values) => {
+      localSets.push({ ...values });
+      Object.assign(stored, values);
+    };
+    harness.chrome.action.setPopup = async (info) => {
+      popups.push(info.popup);
+    };
+    harness.chrome.action.openPopup = async () => {
+      throw new Error("openPopup unavailable");
+    };
+    harness.chrome.tabs.create = async (info) => {
+      created.push(info.url);
+      return { id: 99, url: info.url };
+    };
+    return { chrome: harness.chrome, popups, created, localSets };
+  }
 
-  ctxTwo.setWindowBusy(1, true);
-  check("a busy window does not busy the other", ctxTwo.windowBusy(1) === true && ctxTwo.windowBusy(2) === false);
-  const blockedGroup = await ctxTwo.groupCurrentWindow(1);
-  const blockedUndo = await ctxTwo.undoLastGrouping(1);
-  check("grouping waits on the same window", blockedGroup.result === "busy");
-  check("undo waits on the same window", blockedUndo.result === "busy");
-  check("the other window can still undo", (await ctxTwo.undoLastGrouping(2)).message === "Nothing to undo.");
+  const absent = actionChrome({});
+  const ctxAbsent = loadBackground(absent.chrome);
+  await ctxAbsent.syncActionPopup();
+  check("toolbar click attaches no popup", absent.popups.at(-1) === "");
 
-  let moves = 0;
-  const retryChrome = mockChrome(tabs, async (options) => options.groupId || 40);
-  retryChrome.chrome.tabs.query = async () => [
-    { id: 1, windowId: 1, index: 4, pinned: false, groupId: 3 },
-    { id: 2, windowId: 1, index: 5, pinned: false, groupId: 3 },
-  ];
-  retryChrome.chrome.tabs.ungroup = async () => {};
-  retryChrome.chrome.tabs.move = async () => {
-    moves += 1;
-    throw new Error("move failed");
-  };
-  retryChrome.chrome.tabGroups.get = async (id) => {
-    if (id === 9) return { id, title: "School", color: "blue", collapsed: true };
-    throw new Error("missing group");
-  };
-  retryChrome.stored.undoByWindow = {
-    1: {
-      windowId: 1,
-      opId: "op-fail",
-      state: "completed",
-      mutated: true,
-      layout: {
-        windowId: 1,
-        tabs: [
-          { id: 1, index: 0, pinned: false, groupId: null },
-          { id: 2, index: 1, pinned: false, groupId: 9 },
-        ],
-        groups: [{ id: 9, title: "School", color: "blue", collapsed: true }],
-      },
-    },
-  };
-  const retry = loadBackground(retryChrome.chrome);
-  const firstUndo = await retry.undoLastGrouping(1);
-  check("undo move failure keeps the record", firstUndo.ok === false && firstUndo.undo === true && (await retry.hasUndo(1)) === true);
-  const secondUndo = await retry.undoLastGrouping(1);
-  check("undo can retry after a move failure", secondUndo.ok === false && secondUndo.undo === true && moves === 4);
+  const leftover = actionChrome({ clickToGroup: false });
+  const ctxLeftover = loadBackground(leftover.chrome);
+  await ctxLeftover.syncActionPopup();
+  check("old clickToGroup false no longer attaches a popup", leftover.popups.at(-1) === "");
+
+  const open = actionChrome({});
+  const ctxOpen = loadBackground(open.chrome);
+  open.popups.length = 0;
+  open.created.length = 0;
+  await ctxOpen.openControls();
+  check("open controls opens the panel page", open.created.includes("chrome-extension://group-four/popup.html"));
+  check("open controls restores no popup", open.popups.at(-1) === "");
+
+  const regroup = actionChrome({ mode: "regroup_all" });
+  const ctxRegroup = loadBackground(regroup.chrome);
+  regroup.popups.length = 0;
+  regroup.created.length = 0;
+  await ctxRegroup.handleToolbarClick({ id: 1, windowId: 1 });
+  check("regroup click does not persist a popup", regroup.popups.at(-1) === "" || regroup.popups.length === 0);
+  check("regroup click does not open the panel", !regroup.created.includes("chrome-extension://group-four/popup.html"));
 }
 
 async function applyChecks() {
@@ -865,31 +676,8 @@ async function main() {
   await batchChecks();
   await applyChecks();
   await privacyChecks();
-  const loaded = loadBackground(mockChrome([], async () => 1).chrome);
-  undoPlanChecks(loaded);
-  const described = loaded.describeGroups([
-    { name: "School", ids: [1, 2, 3] },
-    { name: "Note", ids: [4] },
-    { name: "Misc", ids: [5] },
-  ]);
-  check(
-    "preview keeps real groups and a one-tab misc",
-    described.map((group) => `${group.name}:${group.count}`).join(",") === "School:3,Misc:1"
-  );
-  const sentence = loaded.previewMessage(
-    [
-      { name: "School", ids: [1, 2] },
-      { name: "Guitar", ids: [3, 4, 5] },
-    ],
-    true
-  );
-  check(
-    "preview names the groups before anything moves",
-    sentence.startsWith("This would make 2 groups: School, 2 tabs; Guitar, 3 tabs.") &&
-      sentence.includes("The model was unavailable")
-  );
-  await undoApplyChecks();
-  await recoveryChecks();
+  await busyWindowChecks();
+  await actionPopupChecks();
   mergeChecks();
   if (problems.length) {
     console.error(problems.join("\n"));

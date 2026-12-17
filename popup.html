@@ -77,10 +77,6 @@
         margin: 0 0 0.75rem;
         color: var(--muted);
       }
-      #preview {
-        margin: 0 0 0.75rem;
-        padding-left: 1.2rem;
-      }
       #warning,
       #status {
         color: var(--ink);
@@ -91,13 +87,9 @@
       button {
         font: inherit;
         width: 100%;
-        margin: 0 0 0.5rem;
+        margin: 0.75rem 0 0.5rem;
         padding: 0.55rem 0.75rem;
         border: 1px solid var(--line);
-        background: transparent;
-        color: var(--ink);
-      }
-      button.primary {
         background: var(--fill);
         color: var(--fill-ink);
         border-color: transparent;
@@ -129,13 +121,9 @@
     <p id="warning" hidden aria-live="polite">This replaces the groups already in this window.</p>
     <label><input id="reorder" type="checkbox" checked /> Reorder tabs inside a group</label>
     <label><input id="collapse" type="checkbox" checked /> Collapse groups after grouping</label>
-    <ul id="preview" hidden aria-label="Planned groups"></ul>
-    <button type="button" class="primary" id="group">Group tabs</button>
-    <button type="button" id="cancel" hidden>Cancel</button>
+    <button type="button" id="group">Group this window</button>
     <p id="status" aria-live="polite"></p>
-    <button type="button" id="undo" disabled>Undo</button>
-    <label><input id="click-to-group" type="checkbox" /> Group when the icon is clicked</label>
-    <p class="hint">Pin Group Four from the puzzle menu if the icon is hidden. Alt+Shift+G opens this panel. Regroup shows the groups before it changes the window.</p>
+    <p class="hint">Click the Group Four icon to group this window. Alt+Shift+G does the same. Right-click the icon and choose Open Group Four controls for these settings.</p>
     <script src="popup.js"></script>
   </body>
 </html>
