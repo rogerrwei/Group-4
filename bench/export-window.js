@@ -6,5 +6,6 @@
 //    copies the JSON to the clipboard.
 // 4. Save it as bench/fixtures/real/<name>.json (that folder is gitignored).
 //    Reference groupings get added to the file afterwards.
+// 5. Copies all groups in the window now.
 
-copy(JSON.stringify(await (async () => { const w = await chrome.windows.getLastFocused({ windowTypes: ["normal"] }); const tabs = (await chrome.tabs.query({ windowId: w.id })).filter((t) => !t.pinned && !/^(chrome|chrome-extension|about|edge|devtools):/.test(t.url || "")).map((t, i) => ({ id: i + 1, title: t.title || "", url: t.url || "" })); console.log(`Copied ${tabs.length} tabs`); return { name: "Real window", tabs }; })(), null, 2));
+copy(JSON.stringify(await (async () => { const windows = await chrome.windows.getAll({ populate: true }); const groups = await chrome.tabGroups.query({}); const groupMap = Object.fromEntries(groups.map(g => [g.id, { title: g.title || "Untitled", color: g.color, tabs: [] }])); const ungrouped = []; let id = 1; for (const w of windows) { for (const t of w.tabs || []) { if (t.pinned || /^(chrome|chrome-extension|about|edge|devtools):/.test(t.url || "")) continue; const item = { id: id++, title: t.title || "", url: t.url || "" }; if (t.groupId !== -1 && groupMap[t.groupId]) { groupMap[t.groupId].tabs.push(item); } else { ungrouped.push(item); } } } const result = { name: "Real window", groups: Object.values(groupMap).filter(g => g.tabs.length > 0), ungrouped }; console.log(`Copied ${id - 1} tabs across ${result.groups.length} groups`); return result; })(), null, 2));
